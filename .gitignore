@@ -16,3 +16,6 @@ data/
 *.crt
 *.log
 .DS_Store
+compose.override.yaml
+compose.local*.yaml
+tls/

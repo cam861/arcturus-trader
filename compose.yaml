@@ -1,0 +1,94 @@
+name: arcturus-paper
+
+x-tmpfs: &secrets
+  driver: local
+  driver_opts:
+    type: tmpfs
+    device: tmpfs
+    o: size=1m,mode=0755,nosuid,nodev,noexec
+
+x-app: &app
+  build:
+    context: .
+    target: app
+  image: arcturus-app
+  restart: unless-stopped
+  environment: &runtime
+    PROFILE: paper
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
+  depends_on:
+    db:
+      condition: service_healthy
+    bootstrap:
+      condition: service_completed_successfully
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs: [/tmp]
+  logging:
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  bootstrap:
+    build:
+      context: .
+      target: vault
+    image: arcturus-vault
+    environment:
+      PROFILE: paper
+      OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN:?Set OP_SERVICE_ACCOUNT_TOKEN}
+      OP_VAULT: ${OP_VAULT:?Set OP_VAULT}
+      OP_CONFIG_DIR: /tmp/op
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - web-secrets:/out/web
+      - worker-secrets:/out/worker
+      - db-secrets:/out/db
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: arcturus
+      POSTGRES_DB: trader
+      POSTGRES_PASSWORD_FILE: /run/arcturus/db_password
+    volumes:
+      - db-secrets:/run/arcturus:ro
+      - journal:/var/lib/postgresql/data
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U arcturus -d trader"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  web:
+    <<: *app
+    command: [web]
+    ports: ["127.0.0.1:8080:8080"]
+    volumes:
+      - web-secrets:/run/arcturus:ro
+  worker:
+    <<: *app
+    command: [worker]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - worker-secrets:/run/arcturus:ro
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.130.1
+    command: ["--config=/etc/collector.yaml"]
+    volumes:
+      - ./ops/collector.yaml:/etc/collector.yaml:ro
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  journal:
+  web-secrets: *secrets
+  worker-secrets: *secrets
+  db-secrets: *secrets
