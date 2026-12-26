@@ -17,7 +17,7 @@ def observe(account, epoch):
         error = None
     except broker.BrokerError as exc:
         error = str(exc)
-    except Exception:
+    except Exception:  # noqa: BLE001 - redact all provider failures at the worker boundary
         error = "IBKR observation failed. Check gateway and reconnect."
 
     with db.connect() as conn:
@@ -99,7 +99,7 @@ def history_loop(key):
                 result = history.download(config.ROOT, config.STORE_ID, key, **request)
         except history.HistoryError as exc:
             error = str(exc)
-        except Exception:
+        except Exception:  # noqa: BLE001 - redact all provider failures at the worker boundary
             error = "Acquisition failed. Verify provider and storage health."
         with db.connect() as conn:
             status = "failed" if error else "completed"

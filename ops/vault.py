@@ -2,10 +2,10 @@
 
 import json
 import os
-from pathlib import Path
 import secrets
 import subprocess
 import sys
+from pathlib import Path
 
 import pyotp
 from argon2 import PasswordHasher
@@ -16,6 +16,7 @@ def op(*args, template=None):
         ["op", "item", *args, "--vault", os.environ["OP_VAULT"], "--format=json"],
         input=json.dumps(template) if template else "",
         capture_output=True,
+        check=False,
         text=True,
         timeout=60,
     )
@@ -74,6 +75,10 @@ def bootstrap(prefix, live):
                 value = ""
             values[key] = value
 
+    distribute(values)
+
+
+def distribute(values):
     # Distinct tmpfs volumes. Never expose the service token or owner password.
     for service, uid, fields in [
         ("db", 70, ["db_password"]),

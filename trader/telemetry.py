@@ -1,8 +1,8 @@
 """Restrict exported diagnostics to bounded operation names and outcomes."""
 
-from contextlib import contextmanager
 import logging
 import os
+from contextlib import contextmanager
 
 from opentelemetry import metrics, trace
 

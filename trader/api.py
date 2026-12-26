@@ -1,0 +1,326 @@
+"""Same-origin operator console. The API has no order or trading-start routes."""
+
+import hmac
+import secrets
+import time
+from datetime import date
+from uuid import UUID
+
+import pyotp
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from . import config, db, history
+from .telemetry import operation
+
+app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+COOKIE = "__Host-arcturus-live" if config.LIVE else "arcturus-paper"
+DURATION = 4 * 3600
+
+
+def fail(code, detail, **extra):
+    return JSONResponse({"detail": detail, "profile": config.PROFILE, **extra}, status_code=code)
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid(_, __):
+    # Never echo a password, OTP, or submitted body.
+    return fail(422, "Invalid request fields.")
+
+
+@app.exception_handler(HTTPException)
+async def rejected(_, exc):
+    return fail(exc.status_code, exc.detail)
+
+
+@app.middleware("http")
+async def secure(request: Request, call_next):
+    if config.LIVE and request.url.scheme != "https":
+        return fail(403, "HTTPS required.")
+    if request.method == "POST":
+        origin = request.headers.get("origin")
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return fail(403, "Origin rejected.")
+        if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+            return fail(415, "Expected JSON.")
+        size = request.headers.get("content-length", "")
+        if not size.isdigit() or len(size) > 5 or int(size) > 8192:
+            return fail(413, "Invalid request size.")
+    response = await call_next(request)
+    response.headers.update(
+        {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        }
+    )
+    return response
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: str = Field(min_length=1, max_length=512)
+    otp: str = Field(default="", max_length=6)
+
+
+class Command(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, ge=0)
+    profile: str
+
+
+class Acquisition(Command):
+    symbol: str = Field(max_length=16)
+    start: date
+    end: date
+    timespan: str
+    adjusted: StrictBool
+    rights_confirmed: StrictBool
+
+
+def digest(value):
+    return hmac.digest(config.secret("session_key").encode(), value.encode(), "sha256").hex()
+
+
+def authorize(conn, request, mutation=False):
+    token = request.cookies.get(COOKIE, "")
+    session = (
+        conn.execute(
+            "SELECT * FROM sessions WHERE id=%s AND expires>now()", (digest(token),)
+        ).fetchone()
+        if token
+        else None
+    )
+    if not session:
+        raise HTTPException(401, "Please sign in.")
+    if mutation and not secrets.compare_digest(
+        session["csrf"], request.headers.get("x-csrf-token", "")
+    ):
+        raise HTTPException(403, "Refresh your session and retry.")
+    return session
+
+
+def snapshot(conn, session):
+    current = db.control(conn)
+    result = {
+        k: current[k]
+        for k in (
+            "profile",
+            "version",
+            "account",
+            "broker_status",
+            "broker_error",
+            "broker",
+            "massive_configured",
+            "worker_online",
+            "store",
+        )
+    }
+    if not result["store"]:
+        result["store"] = {
+            "ready": False,
+            "message": "Waiting for storage check.",
+            "used_bytes": None,
+            "free_bytes": None,
+            "limit_bytes": 500_000_000_000,
+            "routine_limit_bytes": 450_000_000_000,
+        }
+    result["csrf"] = session["csrf"]
+    result["events"] = conn.execute(
+        "SELECT at,action,detail FROM events ORDER BY id DESC LIMIT 100"
+    ).fetchall()
+    result["jobs"] = []
+    for row in conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100"):
+        params = row.pop("request")
+        result["jobs"].append({**row, **params})
+    return result
+
+
+@app.get("/api/state")
+def state(request: Request):
+    with db.connect() as conn:
+        return snapshot(conn, authorize(conn, request))
+
+
+@app.post("/api/login")
+def login(body: Login, response: Response):
+    with operation("owner.login"), db.connect() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(8102)")
+        failures = conn.execute("""SELECT count(*) AS n FROM events
+            WHERE action='login.failed' AND at>now()-interval '5 minutes'""").fetchone()["n"]
+        if failures >= 5:
+            return fail(429, "Too many attempts. Retry in five minutes.")
+        try:
+            valid = PasswordHasher().verify(config.secret("owner_hash"), body.password)
+        except (VerificationError, ValueError):
+            valid = False
+        if valid and config.LIVE:
+            instant = int(time.time())
+            step = instant // 30
+            valid = (
+                body.otp.isascii()
+                and body.otp.isdigit()
+                and pyotp.TOTP(config.secret("totp_secret")).verify(body.otp, for_time=instant)
+                and conn.execute(
+                    "UPDATE control SET otp_counter=%s WHERE otp_counter<%s", (step, step)
+                ).rowcount
+                == 1
+            )
+        if not valid:
+            db.audit(conn, "login.failed", "Owner credentials rejected.")
+            return fail(401, "Sign-in failed. Check your credentials.")
+        token = secrets.token_urlsafe(32)
+        conn.execute("DELETE FROM sessions WHERE expires<=now()")
+        session = conn.execute(
+            """INSERT INTO sessions(id,csrf,expires)
+            VALUES(%s,%s,now()+%s*interval '1 second') RETURNING *""",
+            (digest(token), secrets.token_urlsafe(32), DURATION),
+        ).fetchone()
+        response.set_cookie(
+            COOKIE, token, httponly=True, secure=config.LIVE, samesite="strict", max_age=DURATION
+        )
+        db.audit(conn, "login", "Owner signed in.")
+        return snapshot(conn, session)
+
+
+def enqueue(conn, current, key, body):
+    if not body.rights_confirmed:
+        raise HTTPException(422, "Confirm market data rights first.")
+    params = body.model_dump(exclude={"version", "profile", "rights_confirmed"})
+    params["symbol"] = params["symbol"].strip().upper()
+    try:
+        history.validate_request(**params)
+    except history.HistoryError as exc:
+        raise HTTPException(422, str(exc)) from None
+    if not current["massive_configured"]:
+        raise HTTPException(409, "Set massive_key in the Providers item and restart.")
+    if not (current["store"] or {}).get("ready"):
+        raise HTTPException(409, "Verify the shared data store and capacity.")
+    for field in ("start", "end"):
+        params[field] = params[field].isoformat()
+    queued = conn.execute(
+        "INSERT INTO jobs(id,request) VALUES (%s,%s) ON CONFLICT DO NOTHING", (key, Jsonb(params))
+    ).rowcount
+    return (
+        f"{params['symbol']} {params['timespan']} bars queued."
+        if queued
+        else "Request already active."
+    )
+
+
+def command(request, action, body):
+    with operation("command." + action), db.connect() as conn:
+        current = db.control(conn, lock=True)
+        session = authorize(conn, request, mutation=True)
+        if body.profile != current["profile"]:
+            raise HTTPException(409, "Profile mismatch.")
+        try:
+            key = UUID(request.headers.get("idempotency-key", ""))
+        except ValueError:
+            raise HTTPException(400, "A unique command UUID is required.") from None
+        data = body.model_dump(mode="json")
+        previous = conn.execute("SELECT * FROM commands WHERE id=%s", (key,)).fetchone()
+        if previous:
+            if (previous["session_id"], previous["action"], previous["body"]) != (
+                session["id"],
+                action,
+                data,
+            ):
+                raise HTTPException(409, "Command UUID has already been used.")
+            return snapshot(conn, session)
+        if action not in ("stop", "logout") and body.version != current["version"]:
+            return fail(
+                409,
+                "State changed. Refresh and retry.",
+                state=jsonable_encoder(snapshot(conn, session)),
+            )
+        if action in ("connect", "reconcile", "history") and not current["worker_online"]:
+            raise HTTPException(503, "Worker unavailable. Inspect IBKR directly.")
+        conn.execute(
+            "INSERT INTO commands(id,session_id,action,body) VALUES(%s,%s,%s,%s)",
+            (key, session["id"], action, Jsonb(data)),
+        )
+        if action == "logout":
+            conn.execute("DELETE FROM sessions WHERE id=%s", (session["id"],))
+            db.audit(conn, action, "Owner session revoked.")
+            response = Response(status_code=204)
+            response.delete_cookie(COOKIE, secure=config.LIVE, httponly=True, samesite="strict")
+            return response
+        if action == "history":
+            detail = enqueue(conn, current, key, body)
+        elif action == "stop":
+            detail = "Entries inhibited. No IBKR orders changed."
+        else:
+            disconnect = action == "disconnect"
+            if not disconnect and not current["account"]:
+                raise HTTPException(409, "Set ibkr_account in the Providers item and restart.")
+            if action == "reconcile" and current["broker_status"] == "disconnected":
+                raise HTTPException(409, "Connect before reconciling.")
+            conn.execute(
+                """UPDATE control SET epoch=epoch+1, broker_status=%s,
+                broker=NULL, broker_error=NULL""",
+                ("disconnected" if disconnect else "connecting",),
+            )
+            detail = (
+                "Observation disconnected." if disconnect else "Requested account verification."
+            )
+        db.audit(conn, action, detail)
+        conn.execute("UPDATE control SET version=version+1")
+        return snapshot(conn, session)
+
+
+@app.post("/api/history")
+def acquire(request: Request, body: Acquisition):
+    return command(request, "history", body)
+
+
+@app.post("/api/{action}")
+def handle(request: Request, action: str, body: Command):
+    if action not in ("logout", "connect", "reconcile", "disconnect", "stop"):
+        raise HTTPException(404, "Unknown command.")
+    return command(request, action, body)
+
+
+@app.get("/api/history/{job_id}/export")
+def export(request: Request, job_id: UUID):
+    with db.connect() as conn:
+        authorize(conn, request)
+        row = conn.execute(
+            "SELECT result FROM jobs WHERE id=%s AND status='completed'", (job_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Completed acquisition not found.")
+    try:
+        lines = history.export_csv(config.ROOT, config.STORE_ID, row["result"]["manifest"])
+    except history.HistoryError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return StreamingResponse(
+        lines,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="massive-{job_id}.csv"'},
+    )
+
+
+@app.get("/health")
+def health():
+    with db.connect() as conn:
+        return {"ready": db.control(conn)["profile"] == config.PROFILE}
+
+
+@app.get("/")
+def index():
+    return FileResponse("frontend/dist/index.html")
+
+
+app.mount("/assets", StaticFiles(directory="frontend/dist/assets", check_dir=False))

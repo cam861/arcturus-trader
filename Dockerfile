@@ -19,8 +19,8 @@ ENTRYPOINT ["python","vault.py"]
 CMD ["bootstrap"]
 
 FROM base AS app
-COPY trader/ trader/
-COPY --from=console /src/dist/ frontend/dist/
+COPY --chown=10001:10001 trader/ trader/
+COPY --chown=10001:10001 --from=console /src/dist/ frontend/dist/
 USER 10001:10001
 ENTRYPOINT ["python","-m","trader"]
 CMD ["web"]
