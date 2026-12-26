@@ -16,6 +16,8 @@ x-app: &app
   environment: &runtime
     PROFILE: paper
     OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
+    NO_PROXY: "collector,db,localhost,127.0.0.1,host.docker.internal"
+    no_proxy: "collector,db,localhost,127.0.0.1,host.docker.internal"
   depends_on:
     db:
       condition: service_healthy

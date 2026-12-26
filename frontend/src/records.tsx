@@ -142,7 +142,7 @@ export function Records<T>({
       {rows.length === 0 ? (
         <p className="border-t px-5 py-6 text-muted-foreground">{empty}</p>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="relative min-w-0 overflow-x-auto">
           <table className="w-full text-left text-[13px] whitespace-nowrap">
             <caption className="sr-only">{title}</caption>
             <thead className="bg-muted/55 text-xs text-muted-foreground">

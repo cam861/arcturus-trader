@@ -1,24 +1,21 @@
 """Restrict exported diagnostics to bounded operation names and outcomes."""
 
-import logging
 import os
 from contextlib import contextmanager
 
-from opentelemetry import metrics, trace
+from opentelemetry import logs, metrics, trace
 
 from . import config
-
-logger = logging.getLogger("arcturus")
 
 
 def configure(service):
     if not os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
         return
-    from opentelemetry.exporter.otlp.proto.http._log_exporter import OTLPLogExporter
+    from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
     from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
     from opentelemetry.sdk.resources import Resource
@@ -33,10 +30,9 @@ def configure(service):
     trace.set_tracer_provider(provider)
     reader = PeriodicExportingMetricReader(OTLPMetricExporter())
     metrics.set_meter_provider(MeterProvider(resource=resource, metric_readers=[reader]))
-    logs = LoggerProvider(resource=resource)
-    logs.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
-    logger.addHandler(LoggingHandler(logger_provider=logs))
-    logger.setLevel(logging.INFO)
+    log_provider = LoggerProvider(resource=resource)
+    log_provider.add_log_record_processor(BatchLogRecordProcessor(OTLPLogExporter()))
+    logs.set_logger_provider(log_provider)
 
 
 @contextmanager
@@ -54,4 +50,4 @@ def operation(name):
             raise
         finally:
             counter.add(1, {"operation": name, "outcome": outcome})
-            logger.info("%s %s", name, outcome)
+            logs.get_logger("trader").emit(body=name, attributes={"outcome": outcome})
