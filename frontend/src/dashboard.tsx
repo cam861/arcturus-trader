@@ -1,0 +1,204 @@
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  BookOpen,
+  ChartNoAxesCombined,
+  Database,
+  LayoutDashboard,
+  LogOut,
+  OctagonPause,
+  WalletCards,
+} from "lucide-react";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarTrigger,
+  useSidebar,
+} from "@/ui/sidebar";
+import { Button } from "@/ui/button";
+import { Environment, Message, age, timestamp } from "@/shared";
+import { Journal } from "@/records";
+import { Accounts, Portfolio, Overview } from "@/portfolio";
+import { History } from "@/history";
+import type { Controls, State } from "@/api";
+import { cn } from "@/utils";
+
+const pages = {
+  overview: { title: "Overview", icon: LayoutDashboard },
+  accounts: { title: "Accounts", icon: WalletCards },
+  portfolio: { title: "Orders & positions", icon: ChartNoAxesCombined },
+  history: { title: "Market data", icon: Database },
+  journal: { title: "Journal", icon: BookOpen },
+};
+type Page = keyof typeof pages;
+function pageFromHash(): Page {
+  const page = location.hash.slice(1);
+  return Object.hasOwn(pages, page) ? (page as Page) : "overview";
+}
+
+function Navigation({ page, controls }: { page: Page; controls: Controls }) {
+  const { setOpenMobile } = useSidebar();
+  return (
+    <Sidebar>
+      <SidebarHeader className="flex-row items-center gap-2.5 px-5 py-6 text-base font-semibold tracking-tight">
+        <img className="size-8" alt="" src="/assets/arcturus.svg" />
+        Arcturus Trader
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup className="px-3">
+          <nav aria-label="Console">
+            <SidebarMenu>
+              {Object.entries(pages).map(([id, { title, icon: Icon }]) => (
+                <SidebarMenuItem key={id}>
+                  <SidebarMenuButton
+                    asChild
+                    isActive={id === page}
+                    className="h-11 gap-3 px-3 text-muted-foreground"
+                  >
+                    <a
+                      href={"#" + id}
+                      aria-current={page === id ? "page" : undefined}
+                      onClick={() => setOpenMobile(false)}
+                    >
+                      <Icon />
+                      {title}
+                    </a>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </nav>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarFooter className="border-t p-3">
+        <SidebarMenuButton
+          className="h-11 gap-3 px-3"
+          onClick={() => void controls.run("logout")}
+        >
+          <LogOut />
+          Sign out
+        </SidebarMenuButton>
+      </SidebarFooter>
+    </Sidebar>
+  );
+}
+
+function clock(zone: string, now: Date) {
+  return now.toLocaleString("en-GB", {
+    timeZone: zone,
+    weekday: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+interface Props {
+  state: State;
+  controls: Controls;
+  message: ReactNode;
+  theme: ReactNode;
+  offline: boolean;
+}
+export function Dashboard({ state, controls, message, theme, offline }: Props) {
+  const [page, setPage] = useState(pageFromHash);
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    function navigate() {
+      setPage(pageFromHash());
+      window.scrollTo(0, 0);
+    }
+    const timer = setInterval(() => setNow(new Date()), 1000);
+    window.addEventListener("hashchange", navigate);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("hashchange", navigate);
+    };
+  }, []);
+  const last = state.broker?.synced_at;
+  const stale =
+    last &&
+    (now.getTime() - Date.parse(last) > 90000 ||
+      offline ||
+      !state.worker_online ||
+      state.broker_status !== "connected");
+  return (
+    <SidebarProvider>
+      <Navigation page={page} controls={controls} />
+      <SidebarInset className="min-w-0">
+        <header className="sticky top-0 z-20 border-b bg-background">
+          <div className="flex min-h-15 items-center gap-1 px-2 sm:gap-3 sm:px-5">
+            <SidebarTrigger className="size-9" />
+            <Environment profile={state.profile} />
+            <span className="min-w-0 truncate font-mono text-xs sm:text-sm">
+              {state.account ?? "Unlinked"}
+            </span>
+            <span className="hidden border-l pl-3 text-muted-foreground md:block">
+              Read only · Engine off
+            </span>
+            <div className="ml-auto flex items-center gap-0.5 sm:gap-3">
+              {theme}
+              <Button
+                variant="outline"
+                className="h-10 gap-1.5 border-destructive/35 bg-destructive/5 text-destructive hover:bg-destructive/15 hover:text-destructive max-sm:px-2! max-sm:text-xs"
+                onClick={() => void controls.run("stop")}
+              >
+                <OctagonPause />
+                Stop entries
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 border-t bg-card px-4 py-2 font-mono text-[11px] text-muted-foreground sm:px-6 sm:text-xs">
+            <span>NY {clock("America/New_York", now)}</span>
+            <span>Brisbane {clock("Australia/Brisbane", now)}</span>
+            <span className="md:hidden">Read only · Engine off</span>
+            <span
+              className={cn("sm:ml-auto", stale && "text-warning")}
+              title={timestamp(last)}
+            >
+              {stale ? "Stale · " : ""}
+              {last ? "Sync " + age(last, now) + " ago" : "No broker sync"}
+            </span>
+          </div>
+          {message && <div className="p-2">{message}</div>}
+        </header>
+        <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-4 sm:gap-6 sm:p-6 lg:px-8 lg:pt-8">
+          <h1>{pages[page].title}</h1>
+          {offline && (
+            <Message>
+              Console offline. Last known values only. Check IBKR directly.
+            </Message>
+          )}
+          {!state.worker_online && (
+            <Message>
+              Worker offline. Broker and download updates are unavailable.
+            </Message>
+          )}
+          {state.broker_error && <Message>{state.broker_error}</Message>}
+          {stale && (
+            <Message>
+              Broker data is stale. Reconcile in Accounts before relying on
+              these values.
+            </Message>
+          )}
+          {page === "overview" && (
+            <Overview state={state} controls={controls} />
+          )}
+          {page === "accounts" && (
+            <Accounts state={state} controls={controls} />
+          )}
+          {page === "portfolio" && <Portfolio state={state} />}
+          {page === "history" && <History state={state} controls={controls} />}
+          {page === "journal" && <Journal events={state.events} />}
+        </div>
+      </SidebarInset>
+    </SidebarProvider>
+  );
+}

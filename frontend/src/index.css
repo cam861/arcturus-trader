@@ -66,14 +66,35 @@
   --danger: var(--color-red-400);
 }
 @layer base {
-  * { @apply border-border; }
-  body { @apply bg-background text-foreground text-sm antialiased tabular-nums; }
-  :focus-visible { @apply outline-2 outline-ring outline-offset-2; }
-  button:enabled, [role="button"], label:has(input[type="checkbox"]) { cursor: pointer; }
-  h1 { @apply text-2xl font-semibold tracking-tight; }
-  h2 { @apply text-base font-semibold tracking-tight; }
-  ::selection { @apply bg-info/25; }
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground text-sm antialiased tabular-nums;
+  }
+  :focus-visible {
+    @apply outline-2 outline-ring outline-offset-2;
+  }
+  button:enabled,
+  [role="button"],
+  label:has(input[type="checkbox"]) {
+    cursor: pointer;
+  }
+  h1 {
+    @apply text-2xl font-semibold tracking-tight;
+  }
+  h2 {
+    @apply text-base font-semibold tracking-tight;
+  }
+  ::selection {
+    @apply bg-info/25;
+  }
   @media (prefers-reduced-motion) {
-    *, *::before, *::after { transition-duration: 0s !important; animation-duration: 0s !important; }
+    *,
+    *::before,
+    *::after {
+      transition-duration: 0s !important;
+      animation-duration: 0s !important;
+    }
   }
 }
