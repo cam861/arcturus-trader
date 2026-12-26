@@ -2,7 +2,7 @@
 
 import unittest
 
-from trader.broker import BrokerError, _check_account, _Gateway
+from trader.broker import BrokerError, _check_account, _Gateway, _label, _number, observe
 
 
 class GatewayPolicy(unittest.TestCase):
@@ -10,8 +10,12 @@ class GatewayPolicy(unittest.TestCase):
         _check_account("DU1234567", "paper")
         _check_account("U1234567", "live")
         for account, profile in [
-            ("U1234567", "paper"), ("DU1234567", "live"), ("U1234567", "unknown"),
-            ("", "paper"), ("U1234567/..", "live"), ("U1234567\n", "live"),
+            ("U1234567", "paper"),
+            ("DU1234567", "live"),
+            ("U1234567", "unknown"),
+            ("", "paper"),
+            ("U1234567/..", "live"),
+            ("U1234567\n", "live"),
         ]:
             with self.assertRaises(BrokerError) as error:
                 _check_account(account, profile)
@@ -19,8 +23,12 @@ class GatewayPolicy(unittest.TestCase):
 
     def test_bad_config_rejected_before_connect(self):
         for url in [
-            "http://localhost", "https://user:password@localhost", "https://example.org",
-            "https://localhost?token=value", "https://localhost/orders", "https://[",
+            "http://localhost",
+            "https://user:password@localhost",
+            "https://example.org",
+            "https://localhost?token=value",
+            "https://localhost/orders",
+            "https://[",
         ]:
             with self.assertRaises(BrokerError) as error:
                 _Gateway(url, "DU1234567", None)
@@ -30,10 +38,29 @@ class GatewayPolicy(unittest.TestCase):
                 _Gateway("https://127.0.0.1:5000", "DU1234567", pin)
 
     def test_transport_only_accepts_observation_routes(self):
-        gateway = _Gateway("https://host.docker.internal:5000/v1/api", "DU1234567", "ab:" * 31 + "ab")
+        gateway = _Gateway(
+            "https://host.docker.internal:5000/v1/api", "DU1234567", "ab:" * 31 + "ab"
+        )
         self.assertEqual(gateway.pin, "ab" * 32)
         for key in ("place", "cancel", "modify", "logout", "iserver/account/orders"):
             with self.assertRaises(KeyError):
                 gateway.read(key)
         with self.assertRaises(BrokerError):
             gateway.read("positions", "../orders")
+
+
+class ObservationSafety(unittest.TestCase):
+    def test_unsafe_configuration_fails_before_io(self):
+        for profile, account in [("PAPER", "U1234567"), ("LIVE", "DU1234567")]:
+            with self.assertRaisesRegex(BrokerError, "Account mismatch"):
+                observe("not a URL", account, profile)
+
+    def test_decimal_precision_and_unknown_values(self):
+        for invalid in [None, "", "infinity", "NaN", "N/A", 1.7976931348623157e308]:
+            self.assertIsNone(_number(invalid))
+        for valid in ["0", "0.00000001", "-123456789123456.99"]:
+            self.assertEqual(_number(valid), valid)
+
+    def test_account_id_redaction(self):
+        self.assertNotIn("1234567", _label("DU1234567"))
+        self.assertNotIn("1234567", _label("U1234567"))
