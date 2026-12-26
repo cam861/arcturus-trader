@@ -74,6 +74,7 @@ class Store:
         self.marker = root / MARKER
         self.device = self._verify()
         self.remaining = 0
+        self.locked = False
 
     def _verify(self) -> tuple[int, int]:
         _directory(self.root)
@@ -97,13 +98,17 @@ class Store:
         with self.marker.open("r+b") as handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             self.verify()
+            self.locked = True
             try:
                 yield
             finally:
                 self.remaining = 0
+                self.locked = False
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
     def reserve(self, size: int) -> None:
+        if not self.locked:
+            raise HistoryError("Storage reservation requires a writer lock.")
         self.verify()
         _check_capacity(_usage(self.root), shutil.disk_usage(self.root).free, size)
         self.remaining = size
