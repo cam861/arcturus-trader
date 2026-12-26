@@ -134,16 +134,16 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
       <Navigation page={page} controls={controls} />
       <SidebarInset className="min-w-0">
         <header className="sticky top-0 z-20 border-b bg-background">
-          <div className="flex min-h-15 items-center gap-1 px-2 sm:gap-3 sm:px-5">
+          <div className="flex min-h-15 items-center gap-1 px-2 lg:gap-3 sm:px-5">
             <SidebarTrigger className="size-9" />
             <Environment profile={state.profile} />
-            <span className="min-w-0 truncate font-mono text-xs sm:text-sm">
+            <span className="min-w-0 truncate font-mono text-xs lg:text-sm">
               {state.account ?? "Unlinked"}
             </span>
-            <span className="hidden border-l pl-3 text-muted-foreground md:block">
+            <span className="hidden border-l pl-3 text-muted-foreground lg:block">
               Read only · Engine off
             </span>
-            <div className="ml-auto flex items-center gap-0.5 sm:gap-3">
+            <div className="ml-auto flex items-center gap-0.5 lg:gap-3">
               {theme}
               <Button
                 variant="outline"
@@ -158,7 +158,7 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
           <div className="flex flex-wrap gap-x-4 gap-y-1 border-t bg-card px-4 py-2 font-mono text-[11px] text-muted-foreground sm:px-6 sm:text-xs">
             <span>NY {clock("America/New_York", now)}</span>
             <span>Brisbane {clock("Australia/Brisbane", now)}</span>
-            <span className="md:hidden">Read only · Engine off</span>
+            <span className="lg:hidden">Read only · Engine off</span>
             <span
               className={cn("sm:ml-auto", stale && "text-warning")}
               title={timestamp(last)}

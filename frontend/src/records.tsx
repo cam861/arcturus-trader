@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -40,6 +40,7 @@ type Props<T> = {
   rows: T[];
   fields: Field<T>[];
   empty: string;
+  identify?: (item: T) => string;
   detail?: (item: T) => ReactNode;
   action?: (item: T) => ReactNode;
 };
@@ -49,10 +50,16 @@ export function Records<T>({
   rows,
   fields,
   empty,
+  identify = JSON.stringify,
   detail,
   action,
 }: Props<T>) {
-  const [selection, setSelection] = useState<T>();
+  // A sheet follows the same record across polls, never its previous row index.
+  const [selected, setSelected] = useState<string>();
+  const selection = selected && rows.find((row) => identify(row) === selected);
+  useEffect(() => {
+    if (!selection) setSelected(undefined);
+  }, [selection]);
   const [query, setQuery] = useState("");
   const columns: ColumnDef<T>[] = fields.map((field) => ({
     id: field.key,
@@ -79,6 +86,10 @@ export function Records<T>({
   });
   const page = table.getState().pagination.pageIndex;
   const pageCount = table.getPageCount();
+  useEffect(() => {
+    if (page > 0 && page >= pageCount)
+      table.setPageIndex(Math.max(0, pageCount - 1));
+  }, [page, pageCount, table]);
   return (
     <Card className="min-w-0 gap-0 overflow-hidden py-0 shadow-none">
       <div className="flex min-h-15 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
@@ -208,7 +219,7 @@ export function Records<T>({
                         aria-label={
                           "View " + title + " record " + (row.index + 1)
                         }
-                        onClick={() => setSelection(row.original)}
+                        onClick={() => setSelected(identify(row.original))}
                       >
                         <Ellipsis />
                       </Button>
@@ -249,7 +260,7 @@ export function Records<T>({
       <Sheet
         open={!!selection}
         onOpenChange={(open) => {
-          if (!open) setSelection(undefined);
+          if (!open) setSelected(undefined);
         }}
       >
         <SheetContent

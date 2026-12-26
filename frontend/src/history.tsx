@@ -63,8 +63,8 @@ function Requests({ jobs }: { jobs: Job[] }) {
   return (
     <>
       {jobs
-        .filter((job) => job.error || job.result?.missing.length)
         .slice(0, 1)
+        .filter((job) => job.error || job.result?.missing.length)
         .map((job) => (
           <Message key={job.id}>
             {job.symbol} · {job.start} – {job.end} ·{" "}
@@ -74,6 +74,7 @@ function Requests({ jobs }: { jobs: Job[] }) {
       <Records
         title="Recent requests"
         rows={jobs}
+        identify={(job) => job.id}
         empty="No historical downloads requested."
         fields={[
           { key: "symbol", label: "Ticker" },
@@ -193,6 +194,10 @@ export function History({
             onSubmit={(event) => {
               event.preventDefault();
               const fields = new FormData(event.currentTarget);
+              // Require a new rights acknowledgement for every submission.
+              event.currentTarget.querySelector<HTMLInputElement>(
+                '[name="rights"]',
+              )!.checked = false;
               void controls.run("history", {
                 rights_confirmed: true,
                 symbol: String(fields.get("symbol")).toUpperCase().trim(),

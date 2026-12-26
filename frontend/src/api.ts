@@ -117,6 +117,7 @@ export function useSession() {
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<{ error: boolean; text: string }>();
   const requestId = useRef(0);
+  const writing = useRef(false);
 
   // A late polling response must never overwrite a command acknowledgement.
   const request = useCallback(
@@ -125,9 +126,12 @@ export function useSession() {
       body?: Owner | HistoryInput,
       current?: State,
     ) => {
-      const id = ++requestId.current;
       const polling = action === "state";
+      if (polling && writing.current) return;
+      const id = ++requestId.current;
+      let responded = false;
       if (!polling) {
+        writing.current = true;
         setPending(true);
         setNotice(undefined);
       }
@@ -155,6 +159,7 @@ export function useSession() {
         });
         const data = res.status === 204 ? null : await res.json();
         if (id !== requestId.current) return;
+        responded = true;
         if (res.ok && action === "logout") {
           setState(undefined);
           setOffline(false);
@@ -169,6 +174,7 @@ export function useSession() {
             setOffline(false);
             return;
           }
+          if (res.status === 409 && data.state) setState(data.state);
           throw new Error(
             typeof data?.detail === "string"
               ? data.detail
@@ -182,7 +188,7 @@ export function useSession() {
           setNotice({ error: false, text: confirmation[action] });
       } catch (error) {
         if (id !== requestId.current) return;
-        setOffline(true);
+        setOffline(polling || !responded);
         if (!polling)
           setNotice({
             error: true,
@@ -194,7 +200,10 @@ export function useSession() {
                   : "No response from the console. Check your connection and try again.",
           });
       } finally {
-        if (id === requestId.current) setPending(false);
+        if (id === requestId.current) {
+          writing.current = false;
+          setPending(false);
+        }
       }
     },
     [],
