@@ -33,10 +33,10 @@ def _check_account(account: str, profile: str):
     _require(prefix and re.fullmatch(prefix + r"[0-9]{5,12}", account), _MISMATCH)
 
 
-def _check_session(status: dict):
-    _require(status.get("competing") is not True, "Resolve the competing IBKR session first.")
-    _require(status.get("authenticated") is True and status.get("connected") is True, _LOGIN)
-    _require(status.get("competing") is False)
+def _check_session(*, authenticated=None, connected=None, competing=None, **_metadata):
+    _require(competing is not True, "Resolve the competing IBKR session first.")
+    _require(authenticated is True and connected is True, _LOGIN)
+    _require(competing is False)
 
 
 def _check_selected(accounts: dict, account: str):
@@ -100,7 +100,7 @@ class _Gateway:
         method = "POST" if name == "status" else "GET"
         # Stay below the gateway's ten requests per second, even over loopback.
         time.sleep(max(0, self.next_request - time.monotonic()))
-        self.next_request = time.monotonic() + 0.11
+        self.next_request = time.monotonic() + 0.15
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
@@ -279,7 +279,7 @@ def observe(url: str, account: str, profile: str, fingerprint: str | None = None
         _check_account(account, profile)
         gateway = _Gateway(url, account, fingerprint)
         started = datetime.now(UTC)
-        _check_session(gateway.read("status"))
+        _check_session(**gateway.read("status"))
         _check_selected(gateway.read("accounts"), account)
         snapshot = {
             "account": "••••" + account[-4:],
@@ -292,7 +292,7 @@ def observe(url: str, account: str, profile: str, fingerprint: str | None = None
         }
         # Discard the whole observation on a mid-read session or account change.
         _check_selected(gateway.read("accounts"), account)
-        _check_session(gateway.read("status"))
+        _check_session(**gateway.read("status"))
         _require(time.monotonic() <= gateway.deadline, "IBKR snapshot expired. Reconcile again.")
         return snapshot
     except ssl.SSLError:
@@ -305,5 +305,13 @@ def observe(url: str, account: str, profile: str, fingerprint: str | None = None
         raise BrokerError(
             "Cannot reach IBKR Client Portal Gateway. Check the gateway and URL."
         ) from None
-    except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+    except (
+        ValueError,
+        TypeError,
+        KeyError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
+        InvalidOperation,
+    ):
         raise BrokerError(_INVALID) from None

@@ -1,8 +1,17 @@
-"""Pure safety checks. No recorded responses or external accounts."""
+"""Local safety checks. No recorded responses or external accounts."""
 
+import socket
 import unittest
 
-from trader.broker import BrokerError, _check_account, _Gateway, _label, _number, observe
+from trader.broker import (
+    BrokerError,
+    _check_account,
+    _check_session,
+    _Gateway,
+    _label,
+    _number,
+    observe,
+)
 
 
 class GatewayPolicy(unittest.TestCase):
@@ -54,6 +63,27 @@ class ObservationSafety(unittest.TestCase):
         for profile, account in [("PAPER", "U1234567"), ("LIVE", "DU1234567")]:
             with self.assertRaisesRegex(BrokerError, "Account mismatch"):
                 observe("not a URL", account, profile)
+
+    def test_session_requires_all_three_flags(self):
+        _check_session(connected=True, authenticated=True, competing=False)
+        for flag in [False, None, 1, "true"]:
+            with self.assertRaisesRegex(BrokerError, "Sign in"):
+                _check_session(connected=True, authenticated=flag, competing=False)
+            with self.assertRaisesRegex(BrokerError, "Sign in"):
+                _check_session(connected=flag, authenticated=True, competing=False)
+        with self.assertRaisesRegex(BrokerError, "competing"):
+            _check_session(connected=True, authenticated=True, competing=True)
+        with self.assertRaises(BrokerError):
+            _check_session(connected=True, authenticated=True)
+
+    def test_unreachable_gateway_does_not_report_empty_portfolio(self):
+        # Reserve a loopback port without listening, so a real connect fails locally.
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 0))
+            url = f"https://127.0.0.1:{port.getsockname()[1]}"
+            with self.assertRaisesRegex(BrokerError, "Cannot reach") as error:
+                observe(url, "DU1234567", "paper")
+            self.assertNotIn("DU1234567", str(error.exception))
 
     def test_decimal_precision_and_unknown_values(self):
         for invalid in [None, "", "infinity", "NaN", "N/A", 1.7976931348623157e308]:
