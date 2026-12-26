@@ -1,4 +1,5 @@
 """Provision once with a write-capable OP identity. Bootstrap only reads named fields."""
+
 import json
 import os
 from pathlib import Path
@@ -14,10 +15,14 @@ def op(*args, template=None):
     result = subprocess.run(
         ["op", "item", *args, "--vault", os.environ["OP_VAULT"], "--format=json"],
         input=json.dumps(template) if template else "",
-        capture_output=True, text=True, timeout=60,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     if result.returncode:
-        raise SystemExit(f"1Password CLI could not {args[0]} the requested items. Check network and vault permissions.")
+        raise SystemExit(
+            f"1Password CLI could not {args[0]} the requested items. Check network and vault permissions."
+        )
     return json.loads(result.stdout)
 
 
@@ -36,11 +41,18 @@ def provision(prefix, live):
         if title in existing:
             print("Kept", title)
             continue
-        op("create", "-", template={
-            "title": title, "category": "SECURE_NOTE",
-            "fields": [{"label": key, "value": value, "type": "CONCEALED"}
-                       for key, value in values.items()],
-        })
+        op(
+            "create",
+            "-",
+            template={
+                "title": title,
+                "category": "SECURE_NOTE",
+                "fields": [
+                    {"label": key, "value": value, "type": "CONCEALED"}
+                    for key, value in values.items()
+                ],
+            },
+        )
         print("Created", title)
 
 

@@ -31,7 +31,20 @@ x-app: &app
       max-file: "3"
 
 services:
+  # Keep the tmpfs mounts alive between bootstrap exit and consumer startup.
+  mounts:
+    image: postgres:17-alpine
+    entrypoint: ["sleep", "infinity"]
+    network_mode: none
+    user: "65534:65534"
+    read_only: true
+    cap_drop: [ALL]
+    volumes:
+      - web-secrets:/web:ro
+      - worker-secrets:/worker:ro
+      - db-secrets:/db:ro
   bootstrap:
+    depends_on: [mounts]
     build:
       context: .
       target: vault
