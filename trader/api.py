@@ -28,7 +28,11 @@ DURATION = 4 * 3600
 
 
 def fail(code, detail, **extra):
-    return JSONResponse({"detail": detail, "profile": config.PROFILE, **extra}, status_code=code)
+    return JSONResponse(
+        {"detail": detail, "profile": config.PROFILE, **extra},
+        status_code=code,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.exception_handler(RequestValidationError)
@@ -46,6 +50,12 @@ async def rejected(_, exc):
 async def secure(request: Request, call_next):
     if config.LIVE and request.url.scheme != "https":
         return fail(403, "HTTPS required.")
+    if (
+        request.url.path.startswith("/api/")
+        and request.url.path != "/api/login"
+        and not request.cookies.get(COOKIE)
+    ):
+        return fail(401, "Please sign in.")
     if request.method == "POST":
         origin = request.headers.get("origin")
         if origin and origin != str(request.base_url).rstrip("/"):
