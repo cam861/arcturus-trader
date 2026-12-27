@@ -4,7 +4,7 @@ Single-owner console for IBKR Web API observation, Massive history and **supervi
 
 **Already connected to the paper gateway?** Follow [the scanner and evaluation guide](docs/operations.md) to add a watchlist without replacing your local gateway or storage settings. Complete [feed qualification](docs/feed.md) before considering [paper execution](docs/paper.md). Production supports observation only. Paid inference, alerts and paper orders are disabled by default. The [GPT-5.4 mini paper overlay](docs/operations.md#gpt-54-mini-for-paper-uat) enables paid reviews with shared US$0.25 daily and US$3 monthly limits.
 
-See the [development plan](docs/development-plan.md) and [PRD v0.4](docs/Arcturus-Trader-PRD.md). The operator console uses real observations. No market fixtures are required.
+See the [development plan](docs/development-plan.md), [PRD v0.4](docs/Arcturus-Trader-PRD.md) and [draft IB Gateway migration PRD](docs/IB-Gateway-Migration-PRD.md). The operator console uses real observations. No market fixtures are required.
 
 ## Quick start on the Docker host
 
