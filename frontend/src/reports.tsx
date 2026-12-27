@@ -36,7 +36,9 @@ import { cn } from "@/utils";
 const exports = {
   books: "Portfolio summary",
   daily: "Daily results",
-  trades: "Trades",
+  trades: "Simulated trades",
+  executions: "Paper executions",
+  comparison: "Paired AI contribution",
   decisions: "Decisions",
   usage: "AI usage",
   reconciliation: "Broker reconciliation",
@@ -139,6 +141,9 @@ function Performance({ report }: { report: Report }) {
     point[day.portfolio] = number(day[metric]);
     byDate.set(day.session, point);
   }
+  const mappings = new Set(report.daily.map((d) => d.mapping));
+  const strategies = new Set(report.daily.map((d) => d.strategy));
+  const mixed = mappings.size > 1 || strategies.size > 1;
   const points = Array.from(byDate.keys())
     .sort()
     .map((k) => byDate.get(k)!);
@@ -167,6 +172,17 @@ function Performance({ report }: { report: Report }) {
           ))}
         </div>
       </div>
+      {report.books.some((b) => !b.eligible) && (
+        <Message>
+          <strong>Insufficient evidence for review. </strong>
+          {mixed
+            ? "Multiple strategies or feed mappings appear in this period. Narrow the dates to a single cohort. "
+            : null}
+          Each portfolio needs 60 complete sessions and 200 closed trades under
+          one strategy, feed mapping, model and settings. Unsettled costs or
+          positions can leave results unavailable.
+        </Message>
+      )}
       <Trends
         title={
           metric === "equity_aud"
@@ -250,15 +266,30 @@ function Performance({ report }: { report: Report }) {
           },
         ]}
       />
-      {report.books.some((b) => !b.eligible) && (
-        <Message>
-          Review requires at least 60 sessions and 200 completed trades per
-          strategy.
-        </Message>
-      )}
+      <div className="grid gap-1.5">
+        <h2>Paired AI contribution</h2>
+        <p className="max-w-prose text-sm text-muted-foreground">
+          C − B measures AI selection and D − C measures additional portfolio
+          discretion. Net differences include AI costs. The 95% interval uses
+          1,000 resamples of paired sessions and needs at least two complete
+          pairs.
+        </p>
+      </div>
       <Records
-        title="Paired AI contribution"
-        rows={report.comparison}
+        title="Net differences · AUD"
+        rows={report.comparison.map((row) => {
+          const low = number(row.low_aud),
+            high = number(row.high_aud);
+          const interval =
+            low == null || high == null
+              ? "Insufficient pairs"
+              : low <= 0 && high >= 0
+                ? "Includes zero"
+                : low > 0
+                  ? "Above zero"
+                  : "Below zero";
+          return { ...row, interval };
+        })}
         empty="No paired sessions available."
         fields={[
           { key: "pair", label: "Comparison" },
@@ -271,23 +302,33 @@ function Performance({ report }: { report: Report }) {
           },
           {
             key: "low_aud",
-            label: "Low AUD",
+            label: "95% lower",
             numeric: true,
             render: (r) => formatted(r.low_aud),
           },
           {
             key: "high_aud",
-            label: "High AUD",
+            label: "95% upper",
             numeric: true,
             render: (r) => formatted(r.high_aud),
           },
+          { key: "interval", label: "95% interval" },
         ]}
       />
       <Records
         title="Daily results by portfolio"
         rows={report.daily}
         empty="No simulated results."
+        detail={(row) => (
+          <div className="space-y-1">
+            <h2>Feed mapping</h2>
+            <code className="text-xs select-all wrap-anywhere">
+              {row.mapping}
+            </code>
+          </div>
+        )}
         fields={[
+          { key: "strategy", label: "Strategy" },
           { key: "session", label: "Session" },
           { key: "portfolio", label: "Portfolio" },
           {
@@ -388,6 +429,142 @@ function Reconciliation({ report }: { report: Report }) {
             numeric: true,
             render: (r) => formatted(r.unrealized_change),
           },
+          {
+            key: "from",
+            label: "First snapshot",
+            render: (r) => timestamp(r.from),
+          },
+          { key: "to", label: "Last snapshot", render: (r) => timestamp(r.to) },
+        ]}
+      />
+    </>
+  );
+}
+
+function Executions({ report }: { report: Report }) {
+  const entries = report.executions.filter((row) => row.leg === "entry");
+  const pending = report.executions.filter(
+    (row) => row.commission == null,
+  ).length;
+  return (
+    <>
+      <Card className="gap-4 p-5 shadow-none">
+        <h2>Paper execution quality</h2>
+        <p className="max-w-prose text-muted-foreground">
+          Each row is an IBKR strategy fill. Entry slippage equals the fill
+          price minus the approved ask in USD per share. Positive values
+          indicate a higher purchase price.
+        </p>
+        <Stats
+          values={[
+            ["Fills", report.executions.length],
+            ["Entry fills", entries.length],
+            [
+              "Above ask",
+              entries.filter((row) => (number(row.slippage_usd) ?? 0) > 0)
+                .length,
+            ],
+            [
+              "Missing comparison",
+              entries.filter((row) => row.slippage_usd == null).length,
+            ],
+            ["Fees pending", pending],
+          ]}
+        />
+      </Card>
+      <Records
+        title="Paper fills"
+        rows={report.executions.map((r) => {
+          const value = number(r.usd),
+            quantity = number(r.quantity);
+          return {
+            ...r,
+            price:
+              value != null && quantity != null && quantity > 0
+                ? value / quantity
+                : null,
+          };
+        })}
+        identify={(row) => row.execution_id}
+        empty="No strategy fills recorded for this paper account in the selected period."
+        action={(row) => (
+          <Button size="sm" asChild variant="outline">
+            <a href={"#decisions/" + encodeURIComponent(row.intent)}>
+              Decision
+            </a>
+          </Button>
+        )}
+        fields={[
+          {
+            key: "symbol",
+            label: "Ticker",
+            render: (r) => (
+              <a
+                className="text-info hover:underline"
+                href={"#decisions/" + encodeURIComponent(r.intent)}
+              >
+                {r.symbol}
+              </a>
+            ),
+          },
+          { key: "leg", label: "Leg" },
+          { key: "quantity", label: "Shares", numeric: true },
+          {
+            key: "price",
+            label: "Fill price USD",
+            numeric: true,
+            render: (r) => formatted(r.price, 4),
+          },
+          {
+            key: "usd",
+            label: "Fill value USD",
+            numeric: true,
+            render: (r) => formatted(r.usd),
+          },
+          {
+            key: "approved_ask",
+            label: "Approved ask",
+            numeric: true,
+            render: (r) =>
+              r.leg === "entry" ? formatted(r.approved_ask, 4) : "—",
+          },
+          {
+            key: "slippage_usd",
+            label: "Slippage USD/share",
+            numeric: true,
+            render: (r) => {
+              const amount = number(r.slippage_usd);
+              if (amount == null) return "—";
+              return (
+                <span
+                  title={r.slippage_usd ?? undefined}
+                  className={cn(
+                    amount > 0 && "text-destructive",
+                    amount < 0 && "text-success",
+                  )}
+                >
+                  {amount > 0 ? "+" : ""}
+                  {formatted(amount, 4)}
+                </span>
+              );
+            },
+          },
+          {
+            key: "commission",
+            label: "Commission USD",
+            numeric: true,
+            render: (r) =>
+              r.commission == null ? "Pending" : formatted(r.commission, 4),
+          },
+          {
+            key: "fx",
+            label: "AUD per USD",
+            numeric: true,
+            render: (r) => formatted(r.fx, 5),
+          },
+          { key: "at", label: "Time", render: (r) => timestamp(r.at) },
+          { key: "execution_id", label: "Execution ID" },
+          { key: "run_id", label: "Run ID" },
         ]}
       />
     </>
@@ -545,6 +722,7 @@ function UsageHistory({ report }: { report: Report }) {
 const views = {
   Performance: Performance,
   Reconciliation: Reconciliation,
+  Executions,
   Hypothetical: Outcomes,
 };
 function period(days: number) {
@@ -641,8 +819,9 @@ export default function Reports({
       ) : (
         <>
           <p className="text-xs text-muted-foreground">
-            {state.profile.toUpperCase()} · {state.account ?? "Unlinked"} ·{" "}
-            {report.start} – {report.end} · Generated {timestamp(report.as_of)}
+            {report.profile.toUpperCase()} · {report.account ?? "Unlinked"} ·{" "}
+            {report.start} – {report.end} · Generated {timestamp(report.as_of)}{" "}
+            · {report.version}
           </p>
           <Surface report={report} />
         </>

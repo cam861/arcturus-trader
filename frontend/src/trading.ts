@@ -224,6 +224,23 @@ export type Report = {
   start: string;
   end: string;
   as_of: string;
+  account: Value;
+  profile: string;
+  version: string;
+  executions: {
+    execution_id: string;
+    symbol: string;
+    run_id: string;
+    intent: string;
+    at: string;
+    leg: string;
+    quantity: string;
+    usd: string;
+    commission: Value;
+    fx: Value;
+    approved_ask: Value;
+    slippage_usd: Value;
+  }[];
   books: {
     portfolio: string;
     sessions: number;
@@ -240,6 +257,8 @@ export type Report = {
     eligible: boolean;
   }[];
   daily: {
+    mapping: string;
+    strategy: string;
     session: string;
     portfolio: string;
     net_aud: Value;
@@ -255,6 +274,8 @@ export type Report = {
     high_aud: Value;
   }[];
   reconciliation: {
+    from: string;
+    to: string;
     session: string;
     currency: string;
     opening: Value;

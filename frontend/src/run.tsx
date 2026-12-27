@@ -129,14 +129,23 @@ export function Exposure({ state }: { state: State }) {
             render: (i) => <Status status={i.status} />,
           },
           { key: "quantity", label: "Requested", numeric: true },
-          { key: "held", label: "Held", numeric: true },
+          {
+            key: "held",
+            label: "Held",
+            numeric: true,
+            render: (i) => (i.problem ? "Unverified" : i.held),
+          },
           {
             key: "protected",
             label: "Protected",
             numeric: true,
             render: (i) => (
-              <span className={cn(i.protected < i.held && "text-destructive")}>
-                {i.protected}
+              <span
+                className={cn(
+                  (i.problem || i.protected < i.held) && "text-destructive",
+                )}
+              >
+                {i.problem ? "Unverified" : i.protected}
               </span>
             ),
           },
