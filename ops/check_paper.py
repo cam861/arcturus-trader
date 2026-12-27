@@ -18,9 +18,33 @@ def verify(client: httpx.Client, password: str):
     public = expect(client.get("/api/state"), 401)
     if public["profile"] != "paper":
         raise RuntimeError("Use an isolated paper deployment for this check.")
+    expect(client.get("/api/feed/report"), 401)
+    expect(client.get("/api/reports"), 401)
     state = expect(client.post("/api/login", json={"password": password}), 200)
     if not state["worker_online"]:
         raise RuntimeError("Worker is offline.")
+    if state["run"]["enabled"] or state["run"]["running"] or state["run"]["intents"]:
+        raise RuntimeError("Use an isolated observation deployment with no paper exposure.")
+    expect(client.get("/api/feed/report"), 200)
+    report = expect(client.get("/api/reports"), 200)
+    if [r["portfolio"] for r in report["books"]] != list("ABCD"):
+        raise RuntimeError("Expected four isolated research books.")
+    for kind in (
+        "books",
+        "daily",
+        "usage",
+        "decisions",
+        "executions",
+        "comparison",
+        "reconciliation",
+        "outcomes",
+        "trades",
+    ):
+        response = client.get(f"/api/reports/{kind}.csv")
+        if response.status_code != 200 or not response.content.startswith(
+            b"version,profile,account,"
+        ):
+            raise RuntimeError(f"Missing export for {kind}.")
     body = {"version": state["version"], "profile": "paper"}
     headers = {"X-CSRF-Token": state["csrf"], "Idempotency-Key": str(uuid4())}
     expect(client.post("/api/stop", json=body), 403)
