@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS experiment_days(
     session date PRIMARY KEY, mapping text NOT NULL, strategy text NOT NULL,
     model text, settings jsonb NOT NULL, opened timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE experiment_days ADD COLUMN IF NOT EXISTS last_seen timestamptz;
+ALTER TABLE experiment_days ADD COLUMN IF NOT EXISTS interrupted boolean NOT NULL DEFAULT false;
 CREATE TABLE IF NOT EXISTS decisions(
     id uuid PRIMARY KEY, at timestamptz NOT NULL DEFAULT clock_timestamp(),
     session date NOT NULL REFERENCES experiment_days(session), symbol text NOT NULL,

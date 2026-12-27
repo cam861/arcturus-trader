@@ -26,6 +26,7 @@ def observe(account, epoch):
         # A late response must never revive a disconnected or superseded session.
         if epoch != state["epoch"]:
             return
+        conn.execute("UPDATE control SET refresh_requested=false")
         if error:
             conn.execute(
                 "UPDATE control SET broker_status='error', broker_error=%s, broker=NULL,fx=NULL",
@@ -58,7 +59,12 @@ def monitor(account):
             idle = paper.can_disconnect(conn)
         status = state["broker_status"]
         if status in ("connected", "connecting") or (status == "error" and not idle):
-            period = 20 if status == "error" or (idle and status == "connected") else 6
+            period = (
+                20
+                if status == "error"
+                or (idle and status == "connected" and not state["refresh_requested"])
+                else 6
+            )
             if time.monotonic() - last >= period:
                 last = time.monotonic()
                 observe(account, state["epoch"])

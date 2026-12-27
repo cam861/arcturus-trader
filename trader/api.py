@@ -1,9 +1,9 @@
-"""Same-origin operator console. The API has no order or trading-start routes."""
+"""Same-origin operator console with explicit, profile-bound paper controls."""
 
 import hmac
 import secrets
 import time
-from datetime import date
+from datetime import date, timedelta
 from uuid import UUID
 
 import pyotp
@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import config, db, history
+from . import config, db, engine, feed, history, paper, reports, strategy
 from .telemetry import operation
 
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -90,6 +90,14 @@ class Command(BaseModel):
     profile: str
 
 
+class Start(Command):
+    mapping: str = Field(max_length=128)
+
+
+class Flatten(Command):
+    confirmation: str = Field(min_length=1, max_length=1024)
+
+
 class Acquisition(Command):
     symbol: str = Field(max_length=16)
     start: date
@@ -146,6 +154,7 @@ def snapshot(conn, session):
             "limit_bytes": 500_000_000_000,
             "routine_limit_bytes": 450_000_000_000,
         }
+    result.update(engine.state(conn, current))
     result["csrf"] = session["csrf"]
     result["events"] = conn.execute(
         "SELECT at,action,detail FROM events ORDER BY id DESC LIMIT 100"
@@ -269,17 +278,35 @@ def command(request, action, body):
             return response
         if action == "history":
             detail = enqueue(conn, current, key, body)
+        elif action == "start":
+            paper.start(conn, current, body.mapping)
+            detail = "Paper start accepted. Only portfolio C can reserve broker entries."
+        elif action == "flatten":
+            paper.flatten(conn, current, body.confirmation)
+            detail = "Flatten requested. Verify remaining exposure at IBKR."
         elif action == "stop":
-            detail = "Entries inhibited. No IBKR orders changed."
+            paper.stop(conn, "Owner inhibited new entries.")
+            detail = "Entries inhibited. Working strategy entries require reconciliation."
+
         else:
             disconnect = action == "disconnect"
+            if not paper.can_disconnect(conn):
+                if action != "reconcile":
+                    raise HTTPException(
+                        409, "Stop and resolve strategy exposure before disconnecting or switching."
+                    )
+                # Keep the verified snapshot, session epoch and protective supervision intact.
+                conn.execute("UPDATE control SET refresh_requested=true,version=version+1")
+                db.audit(conn, action, "Requested account reconciliation.")
+                return snapshot(conn, session)
+
             if not disconnect and not current["account"]:
                 raise HTTPException(409, "Set ibkr_account in 1Password and restart.")
             if action == "reconcile" and current["broker_status"] == "disconnected":
                 raise HTTPException(409, "Connect before reconciling.")
             conn.execute(
                 """UPDATE control SET epoch=epoch+1, broker_status=%s,
-                broker=NULL, broker_error=NULL""",
+                broker=NULL, fx=NULL, broker_error=NULL""",
                 ("disconnected" if disconnect else "connecting",),
             )
             detail = (
@@ -288,6 +315,95 @@ def command(request, action, body):
         db.audit(conn, action, detail)
         conn.execute("UPDATE control SET version=version+1")
         return snapshot(conn, session)
+
+
+@app.exception_handler(paper.PaperError)
+async def paper_rejected(_, exc):
+    return fail(409, str(exc))
+
+
+@app.post("/api/start")
+def start_paper(request: Request, body: Start):
+    return command(request, "start", body)
+
+
+@app.post("/api/flatten")
+def flatten_paper(request: Request, body: Flatten):
+    return command(request, "flatten", body)
+
+
+@app.get("/api/chart/{symbol}")
+def chart(request: Request, symbol: str, session: date | None = None):
+    with db.connect() as conn:
+        authorize(conn, request)
+        day = session or strategy.session()
+        if symbol not in {r["symbol"] for r in feed.snapshot(conn)["symbols"]}:
+            raise HTTPException(404, "Unknown watchlist symbol.")
+        rows = feed.bars(conn, symbol, day)
+        return {
+            "symbol": symbol,
+            "session": day,
+            "bars": [
+                {
+                    k: str(r[k]) if k not in ("at", "complete") and r[k] is not None else r[k]
+                    for k in ("at", "open", "high", "low", "close", "volume", "vwap", "complete")
+                }
+                for r in rows
+            ],
+        }
+
+
+@app.get("/api/decisions/{key}")
+def decision(request: Request, key: UUID):
+    with db.connect() as conn:
+        authorize(conn, request)
+        item = conn.execute("SELECT * FROM decisions WHERE id=%s", (key,)).fetchone()
+        if not item:
+            raise HTTPException(404, "Unknown decision.")
+        for event in conn.execute(
+            "SELECT at,kind,detail FROM paper_events WHERE intent=%s ORDER BY id", (key,)
+        ):
+            item["nodes"].append(
+                {
+                    "id": str(len(item["nodes"]) + 1),
+                    "parent": item["nodes"][-1]["id"],
+                    "label": "Paper " + event["kind"],
+                    "reason": event["at"].isoformat(),
+                    "status": "observed",
+                    "evidence": event["detail"],
+                }
+            )
+        return item
+
+
+def generate(request, start, end):
+    end = end or strategy.session()
+    start = start or end - timedelta(days=89)
+    if not 0 <= (end - start).days <= 366:
+        raise HTTPException(422, "Choose an ordered reporting window of up to 367 calendar days.")
+    with operation("reports.build"), db.connect() as conn:
+        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        authorize(conn, request)
+        return reports.build(conn, start, end)
+
+
+@app.get("/api/reports")
+def report(request: Request, start: date | None = None, end: date | None = None):
+    return generate(request, start, end)
+
+
+@app.get("/api/reports/{kind}.csv")
+def export_report(request: Request, kind: str, start: date | None = None, end: date | None = None):
+    if kind not in reports.KINDS:
+        raise HTTPException(404, "Unknown report.")
+    data = generate(request, start, end)
+    return Response(
+        reports.export(data, kind),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="arcturus-{kind}-{data["end"]}.csv"'
+        },
+    )
 
 
 @app.post("/api/history")

@@ -18,6 +18,7 @@ from .telemetry import operation
 SCHEMA = """
 ALTER TABLE control ADD COLUMN IF NOT EXISTS account_digest text;
 ALTER TABLE control ADD COLUMN IF NOT EXISTS fx text;
+ALTER TABLE control ADD COLUMN IF NOT EXISTS refresh_requested boolean NOT NULL DEFAULT false;
 ALTER TABLE control ADD COLUMN IF NOT EXISTS analyst_key boolean NOT NULL DEFAULT false;
 ALTER TABLE control ADD COLUMN IF NOT EXISTS store_checked timestamptz;
 ALTER TABLE control ADD COLUMN IF NOT EXISTS scan_at timestamptz;
@@ -213,7 +214,8 @@ def decide(signal):
         simulated = False
         if not reason:
             try:
-                risk.check_quote(candidate, datetime.now(UTC)) if not answer else None
+                if not answer:
+                    risk.check_quote(candidate, datetime.now(UTC))
                 if datetime.now(UTC) >= datetime.fromisoformat(candidate["expires_at"]):
                     raise risk.PaperError("Expired after evaluation")
                 cap = books.capacity(
@@ -279,7 +281,7 @@ def scan(conn, market, current, day, window):
     rows = {item["symbol"]: feed.bars(conn, item["symbol"], day) for item in market["symbols"]}
     candidates = []
     now = datetime.now(UTC)
-    moves = {s: strategy.change(r) for s, r in rows.items() if strategy.continuous(r, opening)}
+    synchronized = {}
     run = paper.snapshot(conn)
     for ticker in market["symbols"]:
         symbol = ticker["symbol"]
@@ -304,6 +306,14 @@ def scan(conn, market, current, day, window):
         sample = data[:count] or data
         end = sample[-1]["at"] + timedelta(minutes=1)
         sector = strategy.classify(symbol)
+        if len(sample) not in synchronized:
+            synchronized[len(sample)] = {
+                name: strategy.change(series[: len(sample)])
+                for name, series in rows.items()
+                if len(series) >= len(sample)
+                and strategy.continuous(series[: len(sample)], opening)
+            }
+        moves = synchronized[len(sample)]
         peers = [
             m
             for s, m in moves.items()
@@ -320,7 +330,7 @@ def scan(conn, market, current, day, window):
             revisions=prior.get("revisions", []),
         )
         reason = None
-        if not q:
+        if not q or datetime.fromisoformat(q["quoted_at"]) < end:
             reason = "Need an entitled quote under two seconds old"
         elif (
             not current["fx"]
@@ -443,9 +453,17 @@ def run():
                                 "benchmark": BENCHMARK,
                                 "rates": analyst.RATES,
                                 "prompt": analyst.PROMPT,
+                                "ai": analyst.usage(conn)["configured"],
                             }
                         ),
                     ),
+                )
+                conn.execute(
+                    """UPDATE experiment_days SET last_seen=now(),
+                    interrupted=interrupted OR mapping<>%s OR %s OR
+                      coalesce(now()-last_seen>interval '60 seconds',false)
+                    WHERE session=%s""",
+                    (market["mapping"], market["status"] != "streaming", day),
                 )
                 batch = scan(conn, market, current, day, window)
             for item in batch:
