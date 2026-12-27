@@ -7,7 +7,19 @@ from threading import Thread
 
 from psycopg.types.json import Jsonb
 
-from . import alerts, analyst, broker, config, db, engine, feed, history, paper, strategy
+from . import (
+    alerts,
+    analyst,
+    broker,
+    config,
+    db,
+    engine,
+    feed,
+    history,
+    library,
+    paper,
+    strategy,
+)
 from .telemetry import operation
 
 
@@ -131,6 +143,7 @@ def broker_loop():
             (monitor, (account,)),
             (store_loop, ()),
             (history_loop, (key,)),
+            (library.ticker_loop, (key,)),
             (feed.run, ()),
             (engine.run, ()),
             (engine.simulate, ()),
@@ -155,8 +168,48 @@ def broker_loop():
             time.sleep(0.5)
 
 
+def reporter(job):
+    """Journal download progress at most once a second."""
+    last = 0
+
+    def report(done, total):
+        nonlocal last
+        if done < total and time.monotonic() - last < 1:
+            return
+        last = time.monotonic()
+        with db.connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET progress=%s WHERE id=%s",
+                (Jsonb({"done": done, "total": total}), job),
+            )
+
+    return report
+
+
+def index_library(dataset=None, manifest=None):
+    """Index one new range, or everything on the drive when no range is given."""
+    manifests = None
+    if manifest:
+        with db.connect() as conn:
+            held = library.find(conn, *dataset)
+        manifests = [manifest] + ([held["manifest"]] if held else [])
+    entries = history.catalogue(config.ROOT, config.STORE_ID, manifests)
+    with db.connect() as conn:
+        library.record(conn, entries)
+
+
 def history_loop(key):
+    indexed = reported = False
     while True:
+        if not indexed:
+            try:
+                index_library()
+                indexed = True
+            except Exception:  # noqa: BLE001 - an absent drive must never stop a paper run
+                if not reported:
+                    reported = True
+                    with db.connect() as conn:
+                        db.audit(conn, "library.unavailable", "Library not indexed. Retrying.")
         with db.connect() as conn:
             job = conn.execute("""UPDATE jobs SET status='running' WHERE id=(
                 SELECT id FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1 FOR UPDATE
@@ -170,7 +223,12 @@ def history_loop(key):
             with operation("massive.download"):
                 for field in ("start", "end"):
                     request[field] = date.fromisoformat(request[field])
-                result = history.download(config.ROOT, config.STORE_ID, key, **request)
+                result = history.download(
+                    config.ROOT, config.STORE_ID, key, **request, progress=reporter(job["id"])
+                )
+                index_library(
+                    (result["symbol"], result["timespan"], result["adjusted"]), result["manifest"]
+                )
         except history.HistoryError as exc:
             error = str(exc)
         except Exception:  # noqa: BLE001 - redact all provider failures at the worker boundary

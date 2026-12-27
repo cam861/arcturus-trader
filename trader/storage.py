@@ -58,7 +58,10 @@ def _usage(directory: Path) -> int:
     total = 0
     with os.scandir(directory) as files:
         for item in files:
-            info = item.stat(follow_symlinks=False)
+            try:
+                info = item.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue  # A staged file was published or discarded during the scan.
             if stat.S_ISDIR(info.st_mode):
                 total += _usage(Path(item.path))
             elif not stat.S_ISREG(info.st_mode):
@@ -106,12 +109,15 @@ class Store:
                 self.locked = False
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def reserve(self, size: int) -> None:
+    def reserve(self, size: int, used: int | None = None) -> int:
+        """Return managed usage. Pass it back, plus later writes, to skip rescanning the drive."""
         if not self.locked:
             raise HistoryError("Storage reservation requires a writer lock.")
         self.verify()
-        _check_capacity(_usage(self.root), shutil.disk_usage(self.root).free, size)
+        used = _usage(self.root) if used is None else used
+        _check_capacity(used, shutil.disk_usage(self.root).free, size)
         self.remaining = size
+        return used
 
     def _path(self, key: str, create: bool = False) -> Path:
         relative = Path(key)

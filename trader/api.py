@@ -9,7 +9,7 @@ from uuid import UUID
 import pyotp
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import config, db, engine, feed, history, paper, replay, reports, strategy
+from . import config, db, engine, feed, history, library, paper, replay, reports, strategy
 from .telemetry import operation
 
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -163,6 +163,7 @@ def snapshot(conn, session):
     for row in conn.execute("SELECT * FROM jobs ORDER BY created_at DESC LIMIT 100"):
         params = row.pop("request")
         result["jobs"].append({**row, **params})
+    result["library"] = library.listing(conn)
     return result
 
 
@@ -430,44 +431,82 @@ def handle(request: Request, action: str, body: Command):
     return command(request, action, body)
 
 
-@app.get("/api/history/{job_id}/export")
-def export(request: Request, job_id: UUID):
+@app.get("/api/tickers")
+def find_tickers(request: Request, q: str = Query(max_length=60)):
     with db.connect() as conn:
         authorize(conn, request)
-        row = conn.execute(
-            "SELECT result FROM jobs WHERE id=%s AND status='completed'", (job_id,)
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "Completed acquisition not found.")
+        return library.search(conn, q)
+
+
+def completed(conn, job_id):
+    row = conn.execute(
+        "SELECT result FROM jobs WHERE id=%s AND status='completed'", (job_id,)
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Completed acquisition not found.")
+    return row["result"]
+
+
+def held(conn, symbol, timespan, adjusted):
+    entry = library.find(conn, symbol, timespan, adjusted)
+    if not entry:
+        raise HTTPException(404, "Not in the market data library.")
+    return entry
+
+
+def bars_csv(manifest, name):
     try:
-        lines = history.export_csv(config.ROOT, config.STORE_ID, row["result"]["manifest"])
+        lines = history.export_csv(config.ROOT, config.STORE_ID, manifest)
     except history.HistoryError as exc:
         raise HTTPException(409, str(exc)) from None
     return StreamingResponse(
         lines,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="massive-{job_id}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'},
     )
 
 
-@app.get("/api/history/{job_id}/replay.csv")
-def replay_history(request: Request, job_id: UUID):
+@app.get("/api/library/export.csv")
+def export_library(request: Request, symbol: str, timespan: str, adjusted: bool):
     with db.connect() as conn:
         authorize(conn, request)
-        row = conn.execute(
-            "SELECT result FROM jobs WHERE id=%s AND status='completed'", (job_id,)
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "Completed acquisition not found.")
-        job = row["result"]
-        recorded = {
-            r["session"]: r
-            for r in conn.execute(
-                """SELECT session,evidence->>'bar_end' AS bar_end, verdict FROM decisions
-               WHERE session BETWEEN %s AND %s AND strategy=%s AND portfolio='A' AND symbol=%s""",
-                (job["start"], job["end"], strategy.VERSION, job["symbol"]),
-            )
-        }
+        entry = held(conn, symbol, timespan, adjusted)
+    policy = "adjusted" if adjusted else "unadjusted"
+    return bars_csv(
+        entry["manifest"],
+        f"{entry['symbol']}-{entry['timespan']}-{policy}-{entry['start']}-{entry['end']}",
+    )
+
+
+@app.get("/api/library/replay.csv")
+def replay_library(request: Request, symbol: str):
+    with db.connect() as conn:
+        authorize(conn, request)
+        entry = held(conn, symbol, "minute", False)
+        recorded = decisions(conn, entry)
+    return replay_csv(entry, recorded, f"opening-range-{entry['symbol']}")
+
+
+@app.get("/api/history/{job_id}/export")
+def export(request: Request, job_id: UUID):
+    with db.connect() as conn:
+        authorize(conn, request)
+        job = completed(conn, job_id)
+    return bars_csv(job["manifest"], f"massive-{job_id}")
+
+
+def decisions(conn, job):
+    return {
+        r["session"]: r
+        for r in conn.execute(
+            """SELECT session,evidence->>'bar_end' AS bar_end, verdict FROM decisions
+           WHERE session BETWEEN %s AND %s AND strategy=%s AND portfolio='A' AND symbol=%s""",
+            (job["start"], job["end"], strategy.VERSION, job["symbol"]),
+        )
+    }
+
+
+def replay_csv(job, recorded, name):
     try:
         with operation("history.replay"):
             data = replay.coverage(config.ROOT, config.STORE_ID, job, recorded)
@@ -476,8 +515,17 @@ def replay_history(request: Request, job_id: UUID):
     return Response(
         data,
         media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="opening-range-{job_id}.csv"'},
+        headers={"Content-Disposition": f'attachment; filename="{name}.csv"'},
     )
+
+
+@app.get("/api/history/{job_id}/replay.csv")
+def replay_history(request: Request, job_id: UUID):
+    with db.connect() as conn:
+        authorize(conn, request)
+        job = completed(conn, job_id)
+        recorded = decisions(conn, job)
+    return replay_csv(job, recorded, f"opening-range-{job_id}")
 
 
 @app.get("/health")

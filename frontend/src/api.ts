@@ -58,13 +58,33 @@ export interface Job extends HistoryInput {
   created_at: string;
   status: "queued" | "running" | "completed" | "failed";
   error: string | null;
+  progress: null | { done: number; total: number };
   result: null | {
     manifest: string;
     rows: number;
     downloaded: number;
     reused: number;
     missing: string[];
+    // Absent from requests completed before long ranges were supported.
+    missing_count?: number;
+    available_from?: string | null;
   };
+}
+export interface LibraryEntry extends HistoryInput {
+  name: string | null;
+  updated: string;
+  sessions: number;
+  rows: number;
+  bytes: number;
+  missing: string[];
+  missing_count: number;
+  gaps: [string, string][];
+  manifest: string;
+}
+export interface Ticker {
+  symbol: string;
+  name: string;
+  type: string;
 }
 export interface State {
   run: PaperRun;
@@ -91,6 +111,7 @@ export interface State {
   massive_configured: boolean;
   worker_online: boolean;
   jobs: Job[];
+  library: LibraryEntry[];
   events: { at: string; action: string; detail: string }[];
 }
 
@@ -121,7 +142,7 @@ const confirmation: Record<Command, string> = {
   stop: "Stop acknowledged. Verify working orders and remaining exposure in IBKR.",
   connect: "Connection requested. Waiting for a verified snapshot.",
   disconnect: "Observation disconnected.",
-  history: "Download requested. Track progress in recent requests.",
+  history: "Download requested. Track progress in Downloads.",
   reconcile: "Reconciliation requested.",
   logout: "",
 };

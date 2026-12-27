@@ -7,27 +7,48 @@ import io
 import json
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
 import httpx
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .storage import HistoryError, Store, register, status
 
-__all__ = ["HistoryError", "download", "export_csv", "status", "validate_request"]
+__all__ = [
+    "HistoryError",
+    "catalogue",
+    "download",
+    "export_csv",
+    "status",
+    "tickers",
+    "validate_request",
+]
 
 NY = ZoneInfo("America/New_York")
 SCHEMA = "massive-us-stocks-v1"
+API = "https://api.massive.com"
+EARLIEST = date(2003, 9, 10)  # Massive's first published US equity session.
+SYMBOL = re.compile(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,5})?")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_PART = 500_000
 MAX_MANIFEST = 500_000
+MAX_RANGE = 2_000_000
+MAX_SESSIONS = 10_000
+MAX_LISTED = 50  # Missing dates repeated in the journal. Manifests keep every one.
+PARALLEL = 4
+BATCH = 20  # Sessions published per lock, so the live recorder never waits for a whole range.
+# Requests overlap, decoding does not. The broker loop shares this interpreter.
+DECODING = Lock()
 NUMBER = pa.decimal128(38, 14)
 COLUMNS = pa.schema(
     [
@@ -46,9 +67,13 @@ COLUMNS = pa.schema(
 )
 
 
+class NotEntitled(HistoryError):
+    """The subscription excludes these dates."""
+
+
 @cache
 def _calendar():
-    return exchange_calendars.get_calendar("XNYS")
+    return exchange_calendars.get_calendar("XNYS", start=EARLIEST.isoformat())
 
 
 def _sessions(start: date, end: date) -> list[str]:
@@ -62,12 +87,14 @@ def _sessions(start: date, end: date) -> list[str]:
 
 
 def validate_request(symbol: str, start: date, end: date, timespan: str, adjusted: bool) -> None:
-    if not re.fullmatch(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,5})?", symbol):
+    if not SYMBOL.fullmatch(symbol):
         raise HistoryError("Enter one uppercase US equity ticker.")
     if timespan not in ("minute", "day") or not isinstance(adjusted, bool):
         raise HistoryError("Choose day or minute bars and a split adjustment policy.")
-    if not 0 <= (end - start).days < 366:
-        raise HistoryError("Choose an ordered range of up to 366 calendar days.")
+    if end < start:
+        raise HistoryError("Choose an end date on or after the start date.")
+    if start < EARLIEST:
+        raise HistoryError("Massive history begins on 10 September 2003.")
     if end >= datetime.now(NY).date():
         raise HistoryError("Only dates before today in New York are available.")
     if not _sessions(start, end):
@@ -102,7 +129,7 @@ def _groups(sessions: list[str], available: dict, timespan: str) -> Iterator[lis
 
 
 def _get(client: httpx.Client, symbol: str, timespan: str, adjusted: bool, days: list[str]) -> list:
-    url = f"https://api.massive.com/v2/aggs/ticker/{symbol}/range/1/{timespan}/{days[0]}/{days[-1]}"
+    url = f"{API}/v2/aggs/ticker/{symbol}/range/1/{timespan}/{days[0]}/{days[-1]}"
     params = {"adjusted": str(adjusted).lower(), "sort": "asc", "limit": "50000"}
     for attempt in range(3):
         delay = 2**attempt
@@ -115,7 +142,8 @@ def _get(client: httpx.Client, symbol: str, timespan: str, adjusted: bool, days:
                         if len(payload) + len(block) > 16_000_000:
                             raise HistoryError("Massive response exceeded the safety limit.")
                         payload.extend(block)
-                    body = json.loads(payload, parse_float=Decimal)
+                    with DECODING:
+                        body = json.loads(payload, parse_float=Decimal)
                     if (
                         body.get("status") not in ("OK", "DELAYED")
                         or body.get("adjusted") is not adjusted
@@ -126,10 +154,12 @@ def _get(client: httpx.Client, symbol: str, timespan: str, adjusted: bool, days:
                     ):
                         raise HistoryError("Unexpected or incomplete Massive response.")
                     return body.get("results", [])
-                if code in (401, 403):
-                    raise HistoryError(
-                        "Massive denied access. Check API key, subscription and dates."
+                if code == 403:
+                    raise NotEntitled(
+                        "Your Massive subscription doesn't include this data. Try later dates."
                     )
+                if code == 401:
+                    raise HistoryError("Massive denied access. Check the API key.")
                 if code != 429 and not 500 <= code < 600:
                     raise HistoryError(f"Massive request failed (HTTP {code}).")
                 retry = response.headers.get("retry-after")
@@ -215,11 +245,13 @@ def _table(data: bytes, dataset: dict, entry: dict) -> pa.Table:
     if not (
         table.num_rows == entry["rows"] > 0
         and table.schema.equals(COLUMNS)
-        and set(table["symbol"].to_pylist()) == {dataset["symbol"]}
-        and set(table["session"].to_pylist()) == {day}
+        and pc.unique(table["symbol"]).to_pylist() == [dataset["symbol"]]
+        and pc.unique(table["session"]).to_pylist() == [day]
         and table.schema.metadata[b"dataset"] == _json(dataset)
+        # A session is one interval, so its first and last events bound the rest.
         and all(
-            _session_date(t, dataset["timespan"]) == day for t in table["event_time"].to_pylist()
+            _session_date(t, dataset["timespan"]) == day
+            for t in pc.min_max(table["event_time"]).as_py().values()
         )
     ):
         raise HistoryError("Partition schema, symbol, session or row count mismatch.")
@@ -234,7 +266,7 @@ def _load(store: Store, dataset: dict, entry: dict) -> pa.Table:
     return _table(data, dataset, entry)
 
 
-def _publish(store: Store, dataset: dict, day: str, rows: list) -> dict:
+def _encode(dataset: dict, day: str, rows: list) -> tuple[dict, bytes]:
     output = io.BytesIO()
     table = pa.Table.from_pylist(rows, schema=COLUMNS).replace_schema_metadata(
         {b"dataset": _json(dataset)}
@@ -245,12 +277,48 @@ def _publish(store: Store, dataset: dict, day: str, rows: list) -> dict:
         raise HistoryError("Oversized session partition.")
     entry = {"date": day, "sha256": _hash(data), "bytes": len(data), "rows": len(rows)}
     _table(data, dataset, entry)
-    store.publish(_part(dataset["timespan"], day, entry["sha256"]), data)
-    store.publish(_coverage(dataset, day), _json(entry))
-    return entry
+    return entry, data
 
 
-def _acquire(store: Store, dataset: dict, key: str, sessions: list[str]) -> tuple[dict, int]:
+def _fetch(
+    client: httpx.Client, dataset: dict, group: list[str]
+) -> list[tuple[dict, bytes]] | None:
+    """One provider window, reduced to compressed sessions. None marks an excluded period."""
+    symbol, timespan = dataset["symbol"], dataset["timespan"]
+    try:
+        records = _get(client, symbol, timespan, dataset["adjusted"], group)
+    except NotEntitled:
+        return None
+    with DECODING:
+        grouped = _bars(records, symbol, timespan, group)
+        return [_encode(dataset, day, rows) for day, rows in grouped.items() if rows]
+
+
+def _windows(client, dataset: dict, groups: list[list[str]]) -> Iterator[tuple[list[str], list]]:
+    """Fetch in parallel, newest first. Stop asking once the subscription refuses older dates."""
+    pending = list(reversed(groups))
+    excluded = False
+    with ThreadPoolExecutor(PARALLEL, thread_name_prefix="massive") as pool:
+        running = []
+        try:
+            while pending or running:
+                while pending and not excluded and len(running) < PARALLEL * 2:
+                    group = pending.pop(0)
+                    running.append((group, pool.submit(_fetch, client, dataset, group)))
+                if not running:
+                    return
+                group, future = running.pop(0)
+                encoded = future.result()
+                if encoded is None:
+                    excluded = True
+                yield group, encoded or []
+        finally:
+            for _, future in running:
+                future.cancel()
+
+
+def _held(store: Store, dataset: dict, sessions: list[str]) -> dict:
+    """Verified sessions already on the drive. Published files never change, so no lock."""
     parts = {}
     for day in sessions:
         try:
@@ -262,24 +330,47 @@ def _acquire(store: Store, dataset: dict, key: str, sessions: list[str]) -> tupl
             raise HistoryError("Invalid session manifest.")
         _load(store, dataset, entry)
         parts[day] = entry
-    reused = len(parts)
-    store.reserve((len(sessions) - reused) * (MAX_PART + 150_000) + MAX_MANIFEST + 65536)
-    if reused < len(sessions):
-        if not key or not key.strip():
-            raise HistoryError("Configure the Massive API key.")
-        symbol, timespan, adjusted = dataset["symbol"], dataset["timespan"], dataset["adjusted"]
-        with httpx.Client(
-            headers={"Authorization": f"Bearer {key.strip()}"},
-            timeout=30,
-            follow_redirects=False,
-        ) as client:
-            for group in _groups(sessions, parts, timespan):
-                store.verify()
-                records = _get(client, symbol, timespan, adjusted, group)
-                grouped = _bars(records, symbol, timespan, group)
-                for day, rows in grouped.items():
-                    if rows:
-                        parts[day] = _publish(store, dataset, day, rows)
+    return parts
+
+
+def _acquire(
+    store: Store, dataset: dict, key: str, sessions: list[str], progress: Callable[[int, int], None]
+) -> tuple[dict, int]:
+    parts = _held(store, dataset, sessions)
+    reused = done = len(parts)
+    progress(done, len(sessions))
+    if reused == len(sessions):
+        return parts, reused
+    with store.writer():
+        # Refuse the whole range now if it can't fit. Batches below reserve their actual size.
+        used = store.reserve((len(sessions) - reused) * (MAX_PART + 150_000) + MAX_RANGE + 65536)
+    if not key or not key.strip():
+        raise HistoryError("Configure the Massive API key.")
+    with httpx.Client(
+        headers={"Authorization": f"Bearer {key.strip()}"},
+        timeout=30,
+        follow_redirects=False,
+    ) as client:
+        groups = list(_groups(sessions, parts, dataset["timespan"]))
+        for group, encoded in _windows(client, dataset, groups):
+            for index in range(0, len(encoded), BATCH):
+                batch = encoded[index : index + BATCH]
+                size = sum(len(data) + 150_000 for _, data in batch)
+                with store.writer():
+                    store.reserve(size, used)
+                    for entry, data in batch:
+                        day = entry["date"]
+                        store.publish(_part(dataset["timespan"], day, entry["sha256"]), data)
+                        store.publish(_coverage(dataset, day), _json(entry))
+                        parts[day] = entry
+                used += size
+                progress(done + index + len(batch), len(sessions))
+            done += len(group)
+            progress(done, len(sessions))
+    if not parts:
+        raise HistoryError(
+            "No bars returned. Check the ticker, its listing dates and your Massive plan."
+        )
     return parts, reused
 
 
@@ -292,6 +383,7 @@ def download(
     end: date,
     timespan: str,
     adjusted: bool,
+    progress: Callable[[int, int], None] = lambda done, total: None,
 ) -> dict:
     validate_request(symbol, start, end, timespan, adjusted)
     sessions = _sessions(start, end)
@@ -308,33 +400,33 @@ def download(
     request = {"dataset": dataset, "start": start.isoformat(), "end": end.isoformat()}
     try:
         store = Store(root, store_id)
-        with store.writer():
-            parts, reused = _acquire(store, dataset, key, sessions)
-            if not parts:
-                raise HistoryError("No historical bars returned. Check the ticker and coverage.")
-            missing = [day for day in sessions if day not in parts]
-            manifest = _json(
-                {
-                    **request,
-                    "missing": missing,
-                    "parts": [parts[day] for day in sessions if day in parts],
-                }
-            )
-            digest = _hash(manifest)
-            store.publish(f"manifests/massive/ranges/{digest}.json", manifest)
-            return {
-                "symbol": symbol,
-                "timespan": timespan,
-                "adjusted": adjusted,
-                "start": start.isoformat(),
-                "end": end.isoformat(),
-                "rows": sum(part["rows"] for part in parts.values()),
-                "reused": reused,
-                "downloaded": len(parts) - reused,
-                "missing": missing,
-                "manifest": digest,
-                "fingerprint": _hash(_json(request)),
+        parts, reused = _acquire(store, dataset, key, sessions, progress)
+        manifest = _json(
+            {
+                **request,
+                "missing": [day for day in sessions if day not in parts],
+                "parts": [parts[day] for day in sessions if day in parts],
             }
+        )
+        digest = _pin(store, manifest)
+        first = min(parts)
+        # Dates before the first bar predate the listing or the subscription. Report them once.
+        missing = [day for day in sessions if day > first and day not in parts]
+        return {
+            "symbol": symbol,
+            "timespan": timespan,
+            "adjusted": adjusted,
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "available_from": first if first != sessions[0] else None,
+            "rows": sum(part["rows"] for part in parts.values()),
+            "reused": reused,
+            "downloaded": len(parts) - reused,
+            "missing": missing[:MAX_LISTED],
+            "missing_count": len(missing),
+            "manifest": digest,
+            "fingerprint": _hash(_json(request)),
+        }
     except HistoryError:
         raise
     except OSError:
@@ -350,6 +442,147 @@ def download(
     ):
         # Neither provider payloads, raw HTTP errors nor host paths belong in the journal.
         raise HistoryError("Unable to validate Massive data or stored partitions.") from None
+
+
+def _pin(store: Store, manifest: bytes) -> str:
+    if len(manifest) > MAX_RANGE:
+        raise HistoryError("Range manifest exceeds the supported size.")
+    digest = _hash(manifest)
+    path = f"manifests/massive/ranges/{digest}.json"
+    try:
+        if store.read(path, MAX_RANGE) == manifest:
+            return digest
+    except FileNotFoundError:
+        pass
+    with store.writer():
+        store.reserve(len(manifest) + 65536)
+        store.publish(path, manifest)
+    return digest
+
+
+def _pinned(store: Store, manifest: str) -> dict:
+    if not DIGEST.fullmatch(manifest):
+        raise HistoryError("Invalid manifest ID.")
+    raw = store.read(f"manifests/massive/ranges/{manifest}.json", MAX_RANGE)
+    if _hash(raw) != manifest:
+        raise HistoryError("Range manifest checksum mismatch.")
+    pinned = json.loads(raw)
+    if pinned["dataset"]["schema"] != SCHEMA or not 1 <= len(pinned["parts"]) <= MAX_SESSIONS:
+        raise HistoryError("Unsupported dataset revision.")
+    return pinned
+
+
+def _runs(sessions: list[str], selected: set[str]) -> list[list[str]]:
+    """Collapse selected sessions into inclusive [first, last] pairs."""
+    runs, previous = [], False
+    for day in sessions:
+        if day in selected:
+            if previous:
+                runs[-1][1] = day
+            else:
+                runs.append([day, day])
+        previous = day in selected
+    return runs
+
+
+def _merge(store: Store, dataset: dict, ranges: list[dict]) -> dict:
+    parts, requested = {}, set()
+    for pinned in ranges:
+        parts.update({part["date"]: part for part in pinned["parts"]})
+        days = _sessions(date.fromisoformat(pinned["start"]), date.fromisoformat(pinned["end"]))
+        requested.update(
+            day for day in days if not any(a <= day <= b for a, b in pinned.get("gaps", []))
+        )
+    days = _sessions(date.fromisoformat(min(parts)), date.fromisoformat(max(parts)))
+    absent = [day for day in days if day not in parts]
+    missing = [day for day in absent if day in requested]
+    gaps = _runs(days, {day for day in absent if day not in requested})
+    digest = _pin(
+        store,
+        _json(
+            {
+                "dataset": dataset,
+                "start": days[0],
+                "end": days[-1],
+                "missing": missing,
+                "gaps": gaps,
+                "parts": [parts[day] for day in days if day in parts],
+            }
+        ),
+    )
+    return {
+        "symbol": dataset["symbol"],
+        "timespan": dataset["timespan"],
+        "adjusted": dataset["adjusted"],
+        "start": days[0],
+        "end": days[-1],
+        "sessions": len(parts),
+        "rows": sum(part["rows"] for part in parts.values()),
+        "bytes": sum(part["bytes"] for part in parts.values()),
+        "missing": missing[:MAX_LISTED],
+        "missing_count": len(missing),
+        "gaps": gaps,
+        "manifest": digest,
+    }
+
+
+def catalogue(root: Path, store_id: str, manifests: list[str] | None = None) -> list[dict]:
+    """Merge pinned ranges into one continuous, exportable entry per ticker and bar type.
+
+    Without manifests, rebuild from every range on the drive. The drive stays the record.
+    """
+    try:
+        store = Store(root, store_id)
+        rebuild = manifests is None
+        if rebuild:
+            manifests = sorted(
+                path.stem for path in (root / "manifests/massive/ranges").glob("*.json")
+            )
+        ranges = {}
+        for manifest in manifests:
+            try:
+                pinned = _pinned(store, manifest)
+            except (HistoryError, ValueError, KeyError, TypeError):
+                if not rebuild:
+                    raise
+                continue  # One damaged range must not hide the rest of the library.
+            ranges.setdefault(_json(pinned["dataset"]), []).append(pinned)
+        return [_merge(store, items[0]["dataset"], items) for items in ranges.values()]
+    except HistoryError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError):
+        raise HistoryError("Cannot read the market data library. Check the volume.") from None
+
+
+def tickers(key: str) -> dict[str, tuple[str, str]]:
+    """Active US stocks and funds as symbol to name and type. The key goes only to Massive."""
+    if not key or not key.strip():
+        raise HistoryError("Configure the Massive API key.")
+    url = f"{API}/v3/reference/tickers?market=stocks&active=true&limit=1000&sort=ticker&order=asc"
+    found = {}
+    try:
+        with httpx.Client(
+            headers={"Authorization": f"Bearer {key.strip()}"}, timeout=30, follow_redirects=False
+        ) as client:
+            for _ in range(50):
+                response = client.get(url)
+                if response.status_code != 200:
+                    raise HistoryError(f"Ticker list failed (HTTP {response.status_code}).")
+                body = response.json()
+                for item in body["results"]:
+                    if SYMBOL.fullmatch(item["ticker"]):
+                        found[item["ticker"]] = (
+                            str(item.get("name") or "")[:200],
+                            str(item.get("type") or "")[:20],
+                        )
+                url = body.get("next_url")
+                if not url:
+                    return found
+                if not url.startswith(API + "/"):
+                    break
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError):
+        raise HistoryError("Ticker list unavailable. Retrying later.") from None
+    raise HistoryError("Unexpected ticker list response.")
 
 
 def _csv_lines(tables: list[pa.Table]) -> Iterator[str]:
@@ -370,18 +603,10 @@ def export_csv(root: Path, store_id: str, manifest: str) -> Iterator[str]:
 
 def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, list[pa.Table]]:
     """Verify every referenced partition before sending the HTTP response."""
-    if not DIGEST.fullmatch(manifest):
-        raise HistoryError("Invalid manifest ID.")
     try:
         store = Store(root, store_id)
-        raw = store.read(f"manifests/massive/ranges/{manifest}.json", MAX_MANIFEST)
-        if _hash(raw) != manifest:
-            raise HistoryError("Range manifest checksum mismatch.")
-        pinned = json.loads(raw)
-        dataset = pinned["dataset"]
-        if dataset["schema"] != SCHEMA or not 1 <= len(pinned["parts"]) <= 366:
-            raise HistoryError("Unsupported dataset revision.")
-        tables = [_load(store, dataset, part) for part in pinned["parts"]]
+        pinned = _pinned(store, manifest)
+        tables = [_load(store, pinned["dataset"], part) for part in pinned["parts"]]
         return pinned, tables
     except HistoryError:
         raise

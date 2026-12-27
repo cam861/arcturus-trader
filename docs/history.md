@@ -42,14 +42,24 @@ For an existing registered store, verify its identity and skip registration. Inc
 
 ## Check real acquisition
 
-1. With entitlements confirmed, request a liquid stock for two recent completed trading days. Select one-minute bars and a split adjustment policy. Dates are inclusive, strictly before today in New York, with at most 366 calendar days per request.
+1. With entitlements confirmed, request a liquid stock for two recent completed trading days. Select one-minute bars and a split adjustment policy. Search by company or fund name, or by ticker. Dates are inclusive and strictly before today in New York. A request can cover any period from 10 September 2003.
 2. Check that the result records the row count, downloaded sessions and manifest ID. Export the CSV. Compare OHLCV and UTC event times with Massive. Minute bars use regular XNYS hours, including early closes. Daily bars use the provider's whole trading day. From 7 December 2026, Massive documents a daily start at 21:00 ET on the preceding evening. The session column preserves the trading date. Receipt time is recorded separately.
 3. Repeat the same request. Verified sessions should be reused with the same range manifest ID. Extend the range and confirm only missing sessions are requested. Switch adjustment policy and verify it produces a separate dataset.
 4. Review missing dates. No bar is invented for a period without qualifying trades. A session with zero bars is reported as missing and can be retried. A request with no covered sessions fails. A nonempty session does not establish intraday completeness or qualify a feed for trading.
 
+## Long ranges and the library
+
+The worker splits a long request into windows of up to 28 days, fetches four at a time and publishes the newest first. If Massive excludes a window from your plan, the worker stops asking for older dates and keeps the rest. The request then shows the first available date. A Developer plan covers about 10 years. A failed request keeps its finished sessions, so running it again continues from there.
+
+**Market Data Library** lists one row per ticker, interval and adjustment policy, joined across requests. Periods run from the first to the last trading day with bars. **Gaps** are periods you haven't downloaded. **Missing days** were requested and returned no bars. The CSV covers the whole period. Each row pins a merged manifest under `manifests/massive/ranges/`. PostgreSQL holds an index, which the worker rebuilds from the drive each time it starts.
+
+The worker refreshes the list of active US tickers daily and stores it in PostgreSQL. The web service searches that copy and never receives the Massive key. Enter a delisted ticker exactly.
+
+Split-adjusted sessions keep the adjustment that applied when they were downloaded. If a stock splits later, newly downloaded days use a different basis from the stored ones. Don't extend an adjusted series across a split. Use unadjusted bars instead.
+
 ## Storage and recovery
 
-The worker takes an exclusive advisory lock on the marker before checking coverage, reserving space and contacting Massive. Keep other writers off this directory unless they use the same protocol. The current worker serializes acquisitions, with no automatic cleanup or research project migration. Shared capacity includes staged files and other files in the registered tree. Usage warns at 350 GB, routine reservations stop at 450 GB of the 500 GB allocation, and the filesystem must retain 20 GB free. Use a filesystem that supports advisory locking, hard links and directory sync.
+The worker takes an exclusive advisory lock on the marker to check capacity for the whole request, then again for each batch of up to 20 sessions. It never holds the lock while contacting Massive, so the live recorder can keep writing. Keep other writers off this directory unless they use the same protocol. The current worker serializes acquisitions, with no automatic cleanup or research project migration. Shared capacity includes staged files and other files in the registered tree. Usage warns at 350 GB, routine reservations stop at 450 GB of the 500 GB allocation, and the filesystem must retain 20 GB free. Use a filesystem that supports advisory locking, hard links and directory sync.
 
 Session keys include provider, schema, symbol, bar interval and adjustment policy. Compressed Parquet files under `market-data/massive/` use their SHA-256 digest as the revision. Session manifests publish after verification. A final range manifest under `manifests/massive/ranges/` pins the ordered sessions and missing dates. CSV exports check that manifest and each referenced partition before sending data. Keep exports private.
 

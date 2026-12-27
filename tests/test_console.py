@@ -25,6 +25,9 @@ def test_protected_routes_reject_missing_session_before_dispatch():
         "/api/reports",
         "/api/reports/trades.csv",
         f"/api/decisions/{uuid4()}",
+        "/api/tickers?q=tesla",
+        "/api/library/export.csv?symbol=SPY&timespan=day&adjusted=true",
+        "/api/library/replay.csv?symbol=SPY",
         f"/api/history/{uuid4()}/export",
         f"/api/history/{uuid4()}/replay.csv",
     ]:
