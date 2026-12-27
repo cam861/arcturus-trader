@@ -1,6 +1,6 @@
 # IBKR Web API observation
 
-The worker reads one account through an authenticated [IBKR Client Portal Gateway](https://www.interactivebrokers.com/campus/ibkr-api-page/webapi-doc/). Use the Web API gateway on the Docker host. A TWS or IB Gateway socket cannot serve these HTTP requests. The adapter exposes no order submission, cancellation, account switching or session takeover.
+The worker reads one account through an authenticated [IBKR Client Portal Gateway](https://www.interactivebrokers.com/campus/ibkr-api-page/webapi-doc/). Use the Web API gateway on the Docker host. A TWS or IB Gateway socket cannot serve these HTTP requests. The observation adapter cannot submit or cancel orders, switch accounts or take over another session. A separately gated [paper supervisor](paper.md) handles strategy orders only for an approved paper run.
 
 ## Run the paper gateway on Docker Desktop
 
@@ -57,4 +57,4 @@ The gateway publishes only on loopback. Other local processes that can reach it 
 - **Disconnect** ends observation in Arcturus. Log out separately at IBKR. Reconnect while logged out to check the sign-in warning. After signing back in, reconnect and check that new observations resume with entries disabled.
 - In an isolated paper deployment, an incorrect allowlisted account must fail before balances are displayed. Restore the intended account through 1Password and rerun bootstrap. On competing sessions, stale responses or portfolio discrepancies, inspect IBKR directly.
 
-The worker checks brokerage authentication and the selected account before and after each read. It obtains summary, ledger, paginated positions, orders and executions through fixed GET endpoints. The only POST checks `/iserver/auth/status`. A missing required response, a mismatched account or a read lasting over 20 seconds invalidates the observation. No live quotes, automated entries or protective actions are enabled.
+The worker checks brokerage authentication and the selected account before and after each read. It obtains summary, ledger, paginated positions, orders and executions through fixed GET endpoints. During account observation the only POST checks `/iserver/auth/status`. A missing required response, a mismatched account or a read lasting over 20 seconds invalidates the observation. To observe streaming quotes, configure [the optional paper watchlist](operations.md). Keep execution disabled through qualification.

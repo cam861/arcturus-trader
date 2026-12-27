@@ -1,8 +1,21 @@
 # From PRD v0.4 to acceptance
 
-Reviewed [the requirements](Arcturus-Trader-PRD.md) at main 02a5bf2. The initial UAT milestone cuts across stages 1 and 2. It proves two operator workflows on real services. The first full paper session remains a later milestone. No fixtures, paid acquisitions, inference, or order transmission are part of this build.
+Reviewed [the requirements](Arcturus-Trader-PRD.md) at main 02a5bf2. The initial UAT milestone cuts across stages 1 and 2. It proves two operator workflows on real services. The next development increment adds paper research and gated execution. Actual broker acceptance remains a separate supervised milestone.
 
-## Decisions and dependencies
+## Paper research increment
+
+The requested items 3–6 below refer to the follow-up work after paper gateway and history setup. The PRD numbers the later AWS and live releases separately. Neither release is enabled here.
+
+| Item | Agent ownership and delivered code | Remaining acceptance |
+|---|---|---|
+| 3. Market observation | Feed agent owns WebSocket TLS, pacing, Parquet recording, qualification and baseline reads. Integrator owns the opening range scanner and verified historical replay. | Confirm rights, contracts, units and the frozen 20-session comparison on the operator host. |
+| 4. AI and risk | Integrator owns evidence, structured opinion validation, usage ledger and budget controls. Broker agent owns AUD sizing, FX and loss constraints. | Approve a model revision, rates and caps. Verify provider usage, timeouts and ledger reconciliation. |
+| 5. Automated paper | Broker agent owns the fenced C writer, protection, reconciliation and recovery. Console agent owns readiness, Start, Stop and typed Flatten. | Test the [paper runbook](paper.md) under supervision after review. |
+| 6. Evaluation | Integrator owns A–D books, reporting queries and notifications. Console agent owns graph, charts, comparisons, print and CSV views. | Compare with broker statements, validate alerts and collect 60 complete sessions and 200 closed trades per evaluated strategy. |
+
+Use [the operating guide](operations.md) and [verification record](verification.md). The original work breakdown follows for traceability.
+
+## Initial observation decisions and dependencies
 
 - The operator requested the IBKR Web API. Use the Client Portal Gateway with interactive sign-in and MFA. A TWS socket is a different protocol. Re-qualify live feeds before treating any Web API feed as suitable for signals.
 - A deployment owns one profile, allowlisted account, database and vault. Connecting observes only, Stop records the existing entry inhibition, and disconnect discards the displayed snapshot. Never claim to have cancelled external orders or flattened holdings.
@@ -10,7 +23,7 @@ Reviewed [the requirements](Arcturus-Trader-PRD.md) at main 02a5bf2. The initial
 - Keep licensed files on the explicitly configured store. PostgreSQL, authentication and broker monitoring must work without that drive. Use the real broker and Massive for acceptance. Missing credentials or incomplete observations leave their checks pending.
 - Secrets are scoped to the environment. Use a provisioning identity only to create missing vault items. Switch to a read-only account for routine bootstrap.
 
-## Current swarm
+## Original observation swarm
 
 One integrator and three bounded implementation agents work on disjoint paths and commit independently. Each agent owns its tests and contract documentation. The integrator reviews the joined system and records remaining evidence.
 
@@ -21,9 +34,9 @@ One integrator and three bounded implementation agents work on disjoint paths an
 | Console | TypeScript operator screens, dark/light theme, account status and data workflow | Exercise sign-in, navigation, Stop, missing states and mobile layout against the API. |
 | Integrator | 1Password CLI, Compose, PostgreSQL, FastAPI sessions, audit and command processing, telemetry, end-to-end checks | Freeze API first. Integrate and test each adapter, verify restart, stale requests and isolation, then run operator checklist. |
 
-## Follow-on work in dependency order
+## PRD acceptance gates
 
-Each row is a separate acceptance gate. Assign one agent per independent work item in a row and reserve a fourth for integration. Start the next row only after its prerequisites pass. Keep the broker writer disabled throughout observation.
+Each row is a separate acceptance gate. Assign one agent per independent work item in a row and reserve a fourth for integration. Development can proceed in parallel. Require the preceding evidence before operator activation. Keep the broker writer disabled throughout observation.
 
 | Gate | Work items for independent agents | Required evidence |
 |---|---|---|

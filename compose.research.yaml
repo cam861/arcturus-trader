@@ -1,0 +1,34 @@
+# Paper only. Copy to compose.local-research.yaml and review docs/operations.md.
+# Keep the current compose.override.yaml with the gateway, pin and data mounts.
+x-switches: &switches
+  AI_ENABLED: "disabled"
+  ALERTS_ENABLED: "disabled"
+
+x-research: &research
+  <<: *switches
+  BENCHMARK: SPY
+  SECTORS: "SPY:Benchmark,AAPL:Technology,MSFT:Technology"
+  AI_MODEL: ""
+  AI_DATA_RIGHTS: ""
+  AI_RATE_VERSION: ""
+  AI_INPUT_PER_M: "0"
+  AI_CACHED_PER_M: "0"
+  AI_OUTPUT_PER_M: "0"
+  AI_DAILY_USD: "0"
+  AI_MONTHLY_USD: "0"
+  PAPER_REVIEWED_MAPPING: ""
+  PAPER_EXECUTION: "disabled"
+
+services:
+  bootstrap:
+    environment: *switches
+  web:
+    environment: *research
+  worker:
+    environment:
+      <<: *research
+      # Verify contracts and rights before subscribing. An empty list turns the feed off.
+      FEED_CONIDS: "SPY:756733,AAPL:265598,MSFT:272093"
+      FEED_START: ""
+      # Uncomment only after verifying whether 7762 counts shares (1) or lots (100).
+      # FEED_VOLUME_MULTIPLIER: "1"

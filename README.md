@@ -1,8 +1,10 @@
 # Arcturus Trader
 
-Private, single-owner console for **observation UAT**. Connect an authenticated IBKR Web API session, inspect account state, and download historical US equity bars from Massive. This release has no order submission, cancellation, automatic trading, inference or paid acquisition routes. Stop entries records that entries are inhibited. It leaves broker holdings and orders unchanged.
+Single-owner console for IBKR Web API observation, Massive history and **supervised paper UAT**. The default deployment observes the configured account and downloads requested history. The optional research configuration adds live scanning, decision review, four independent virtual books and performance reporting.
 
-Read the [development plan](docs/development-plan.md) for the staged implementation of [PRD v0.4](docs/Arcturus-Trader-PRD.md). The Web API replaces the proposed TWS transport for this milestone. The console refreshes every five seconds and uses real observations only.
+**Already connected to the paper gateway?** Follow [the scanner and evaluation guide](docs/operations.md) to add a watchlist without replacing your local gateway or storage settings. Complete [feed qualification](docs/feed.md) before considering [paper execution](docs/paper.md). Production supports observation only. Paid inference, alerts and paper orders are disabled by default.
+
+See the [development plan](docs/development-plan.md) and [PRD v0.4](docs/Arcturus-Trader-PRD.md). The operator console uses real observations. No market fixtures are required.
 
 ## Quick start on the Docker host
 
@@ -28,6 +30,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    | Arcturus Trader Paper Service | Generated `db_password` and `session_key`. Changing the vault field alone cannot rotate an existing PostgreSQL password. |
    | IBKR | Set `ibkr_account` to the exact paper account ID, including its DU or DUR prefix. |
    | Massive | Set `massive_key` to the API key for historical stock bars. |
+   | Arcturus Trader Paper AI | Optional `openai_key` and `alert_webhook`, read only when their respective switches are enabled. |
 
    Provisioning preserves existing items. Bootstrap reads `IBKR/ibkr_account` and `Massive/massive_key` directly from the selected vault. If you used the earlier combined Paper Providers item, move its values into those two fields before upgrading. A new installation can leave either field set to `UNSET` to disable that integration. A missing item or unreadable field stops bootstrap.
 
@@ -58,10 +61,10 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
 | Overview | PAPER, masked account or Unlinked, engine off. Missing observations have no invented values. Light and dark preferences survive reload. |
 | Accounts | Sign in at IBKR and connect. Compare account suffix, cash, buying power, positions, orders and executions. Reconcile and check the timestamp advances. Wrong account, competing session or failed authentication prevents a usable snapshot. |
 | Market data | Confirm existing entitlements and private retention rights. Request two completed sessions for one ticker, check downloaded sessions, inspect the manifest and export CSV. Repeat for reuse. Repeat with a different interval. Review missing sessions explicitly. |
-| Journal | Sign-ins, disconnects, Stop and acquisition outcomes are recorded. After Stop verify existing IBKR orders have not changed. |
+| Journal | Sign-ins, disconnects, Stop and acquisition outcomes are recorded. In observation mode, verify Stop leaves broker orders unchanged. In an armed run, Stop inhibits entries and requests cancellation of known strategy buys. |
 | Recovery | Restart the worker. Confirm the UI returns to disconnected, the journal survives, and a fresh Connect is required. Check drive identity before restarting downloads. |
 
-The worker reconciles approximately every 20 seconds while connected. A failed read clears the displayed snapshot. A successful snapshot older than 90 seconds is stale. The app does not sign in to IBKR, supply MFA, switch accounts, close unrelated positions or certify that an account is flat. Review discrepancies directly at IBKR.
+The worker reconciles approximately every 20 seconds during observation and more often during an active paper run. A failed read clears the displayed snapshot. A successful snapshot older than 90 seconds is stale. The app does not sign in to IBKR, supply MFA, switch accounts, close unrelated positions or certify that an account is flat. Review discrepancies directly at IBKR.
 
 ## Production observation only
 
@@ -93,6 +96,6 @@ docker compose config -q
 docker compose -f compose.yaml -f compose.live.yaml config -q
 ```
 
-For an isolated running paper console, `uv run python ops/check_paper.py` prompts for the console password and tests access, CSRF, profile isolation, replay, stale versions and session revocation. It records two Stop commands and makes no provider calls. Use Python 3.12 and Node 24. No market fixtures are needed.
+For an isolated observation-only paper console without strategy exposure, `uv run python ops/check_paper.py` prompts for the console password and tests access, CSRF, profile isolation, replay, stale versions and session revocation. It records two Stop commands and makes no provider calls. Use Python 3.12 and Node 24. No market fixtures are needed.
 
 The [verification notes](docs/verification.md) distinguish completed checks from provider acceptance still needed on the operator host.
