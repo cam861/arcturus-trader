@@ -400,3 +400,239 @@ def _assert_account(current, account):
         and current["account_digest"] == hashlib.sha256(account.encode()).hexdigest(),
         "Paper account verification failed.",
     )
+
+
+def _actions(conn, order):
+    return {
+        a["kind"]: a
+        for a in conn.execute("SELECT * FROM paper_actions WHERE intent=%s", (order["id"],))
+    }
+
+
+def _find_leg(order, row, ids):
+    possible = [
+        name
+        for name in ("entry", "stop", "exit")
+        if row.get("client_ref") == reference(order["id"], name)
+        or (ids.get(name) and ids[name] == row.get("order_id"))
+    ]
+    if not possible:
+        return None
+    require(
+        len(possible) == 1 and row.get("symbol") == order["symbol"], "Conflicting order identity."
+    )
+    leg = possible[0]
+    require(
+        row.get("side") in (("BUY", "B") if leg == "entry" else ("SELL", "S")),
+        "Broker side differs from intent.",
+    )
+    if row.get("conid"):
+        require(str(row["conid"]) == str(order["candidate"]["conid"]), "Broker contract mismatch.")
+    if ids.get(leg) and row.get("order_id"):
+        require(ids[leg] == row["order_id"], "Conflicting broker ID.")
+    return leg
+
+
+def _capture_legs(order, snapshot, ids):
+    legs = dict(order["legs"])
+    seen = set()
+    for item in snapshot["orders"]:
+        name = _find_leg(order, item, ids)
+        if not name:
+            continue
+        require(
+            name not in seen and re.fullmatch(r"[0-9]+", item.get("order_id") or ""),
+            "Duplicate or invalid order ID.",
+        )
+        seen.add(name)
+        ids[name] = item["order_id"]
+        filled = _whole(item["filled"])
+        require(
+            legs.get(name, {}).get("filled", 0) <= filled <= order["quantity"],
+            "Out-of-order or oversized fill.",
+        )
+        remaining = 0 if _terminal(item["status"]) else _whole(item["remaining"])
+        require(filled + remaining <= order["quantity"], "Broker quantity exceeds intent.")
+        if name == "entry" and not _terminal(item["status"]):
+            require(filled + remaining == order["quantity"], "Entry quantity changed.")
+        legs[name] = {
+            "id": ids[name],
+            "filled": filled,
+            "remaining": remaining,
+            "status": item["status"],
+            "price": item.get("stop_price"),
+            "type": item.get("type"),
+        }
+    for name, leg in legs.items():
+        require(name in seen or _terminal(leg["status"]), "Working order missing. Inspect IBKR.")
+    return legs
+
+
+def _capture_fills(conn, order, current, ids):
+    for trade in current["broker"]["fills"]:
+        name = _find_leg(order, trade, ids)
+        if not name:
+            continue
+        qty = _whole(trade["quantity"])
+        require(
+            qty > 0 and trade["currency"] == "USD" and trade["execution_id"],
+            "Missing execution details.",
+        )
+        fee = number(trade["commission"]) if trade["commission"] is not None else None
+        row = conn.execute(
+            """INSERT INTO paper_fills
+            (execution_id,intent,leg,quantity,usd,commission,fx,at) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(execution_id) DO UPDATE SET commission=COALESCE(paper_fills.commission,excluded.commission)
+            WHERE paper_fills.intent=excluded.intent AND paper_fills.leg=excluded.leg
+                AND paper_fills.quantity=excluded.quantity AND paper_fills.usd=excluded.usd
+            RETURNING execution_id""",
+            (
+                trade["execution_id"],
+                order["id"],
+                name,
+                qty,
+                number(trade["price"]) * qty,
+                fee,
+                number(current.get("fx") or order["candidate"]["fx"]),
+                instant(trade["time"]),
+            ),
+        ).fetchone()
+        require(row, "Execution correction needs manual review.")
+    return {
+        r["leg"]: r["qty"]
+        for r in conn.execute(
+            """SELECT leg,SUM(quantity) AS qty
+        FROM paper_fills WHERE intent=%s GROUP BY leg""",
+            (order["id"],),
+        )
+    }
+
+
+def _review(conn, current, order, synced):
+    actions = _actions(conn, order)
+    if not actions or synced <= max(action["at"] for action in actions.values()):
+        return
+    ids = {key: leg["id"] for key, leg in order["legs"].items()}
+    for action in actions.values():
+        ids.update(action["ids"])
+    s = current["broker"]
+    legs = _capture_legs(order, s, ids)
+    totals = _capture_fills(conn, order, current, ids)
+    require("entry" in legs and "stop" in legs, "Bracket not confirmed. Inspect IBKR immediately.")
+    require(
+        "exit" not in actions or "exit" in legs, "Exit not confirmed. Check IBKR before acting."
+    )
+    held = legs["entry"]["filled"] - sum(
+        leg["filled"] for key, leg in legs.items() if key != "entry"
+    )
+    pending = legs["entry"]["remaining"]
+    actual = sum(number(p["quantity"]) for p in s["positions"] if p["symbol"] == order["symbol"])
+    require(held >= 0 and actual == held, "Position mismatch. Ownership unresolved.")
+    own_ids = set(ids.values())
+    require(
+        all(
+            o["symbol"] != order["symbol"] or o["order_id"] in own_ids or _terminal(o["status"])
+            for o in s["orders"]
+        ),
+        "External order on strategy symbol. Inspect IBKR.",
+    )
+    stop_leg = legs["stop"]
+    valid = (
+        stop_leg["status"] in ("Submitted", "PreSubmitted")
+        and str(stop_leg["type"]).upper() in ("STP", "STOP")
+        and stop_leg["price"] is not None
+        and number(stop_leg["price"]) == number(order["candidate"]["stop"])
+        and stop_leg["remaining"] == held
+    )
+    protected = held if valid else 0
+    complete = all(totals.get(k, 0) == leg["filled"] for k, leg in legs.items())
+    done = all(_terminal(leg["status"]) for leg in legs.values())
+    exiting = "exit" in actions or "cancel_stop" in actions
+    problem = None
+    if not held and done and complete:
+        status = "closed"
+    elif exiting:
+        status = "exiting"
+        if "exit" in legs and _terminal(legs["exit"]["status"]) and held:
+            problem = "Residual exposure after exit. Inspect IBKR immediately."
+    elif held and not valid:
+        status = "gap"
+        problem = "Protective gap. Cancelling remaining entry and requesting controlled exit."
+    elif held:
+        status = "protected"
+    else:
+        status = "working"
+        if pending and _terminal(stop_leg["status"]):
+            problem = "Protective order unavailable. Cancelling entry."
+    if not complete:
+        problem = problem or "Fill quantities and execution ledger disagree."
+    if problem:
+        stop(conn, problem)
+        if problem != order["problem"]:
+            db.audit(conn, "paper.incident", problem)
+    if legs != order["legs"] or status != order["status"] or problem != order["problem"]:
+        _event(
+            conn,
+            order,
+            "reconciled",
+            legs=legs,
+            status=status,
+            held=held,
+            protected=protected,
+            pending=pending,
+            problem=problem,
+        )
+        conn.execute("UPDATE control SET version=version+1")
+    conn.execute(
+        """UPDATE paper_intents SET legs=%s,held=%s,pending=%s,protected=%s,
+        last_sync=%s,status=%s,problem=%s WHERE id=%s""",
+        (Jsonb(legs), held, pending, protected, synced, status, problem, order["id"]),
+    )
+
+
+def _incident(conn, order, reason):
+    stop(conn, reason)
+    if order["problem"] != reason:
+        db.audit(conn, "paper.incident", reason)
+        _event(conn, order, "incident", reason=reason)
+        conn.execute("UPDATE control SET version=version+1")
+    conn.execute(
+        """UPDATE paper_intents SET status='unresolved',protected=0,problem=%s
+                    WHERE id=%s""",
+        (reason, order["id"]),
+    )
+
+
+def reconcile(conn, current):
+    if current["profile"] != "paper" or not current.get("broker"):
+        return
+    synced = instant(current["broker"]["synced_at"])
+    # Revisit recently closed intents if a later execution is reported after cancellation.
+    rows = conn.execute(
+        """SELECT i.*,r.account_digest FROM paper_intents i JOIN paper_runs r
+        ON i.run_id=r.id WHERE i.status NOT IN ('void','reserved')
+        AND (i.status!='closed' OR r.session_date=%s)""",
+        (_today(),),
+    ).fetchall()
+    for order in rows:
+        if order["last_sync"] and synced <= order["last_sync"]:
+            continue
+        if order["status"] == "closed":
+            known = {leg["id"] for leg in order["legs"].values()}
+            increased = any(
+                o["order_id"] in known
+                and any(
+                    leg["id"] == o["order_id"] and number(o["filled"] or 0) > leg["filled"]
+                    for leg in order["legs"].values()
+                )
+                for o in current["broker"]["orders"]
+            )
+            if not increased:
+                continue
+        try:
+            require(
+                order["account_digest"] == current["account_digest"], "Unresolved account mismatch."
+            )
+            _review(conn, current, order, synced)
+        except PaperError as error:
+            _incident(conn, order, str(error))
