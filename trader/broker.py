@@ -211,6 +211,9 @@ def _orders(gateway: _Gateway, account: str):
     return [
         {
             "order_id": _label(row["orderId"]),
+            "client_ref": _label(row.get("order_ref") or row.get("cOID") or row.get("orderRef")),
+            "conid": _label(row.get("conid")),
+            "stop_price": _number(row.get("auxPrice") or row.get("stopPrice") or row.get("price")),
             "symbol": _label(row.get("ticker") or row.get("conid")),
             "side": _label(row.get("side")),
             "type": _label(row.get("orderType")),
@@ -229,6 +232,8 @@ def _fills(gateway: _Gateway, account: str):
     return [
         {
             "execution_id": _label(row["execution_id"]),
+            "order_id": _label(row.get("order_id") or row.get("orderId")),
+            "client_ref": _label(row.get("order_ref") or row.get("orderRef")),
             "symbol": _label(row.get("symbol") or row.get("conid")),
             "side": _label(row.get("side")),
             "quantity": _number(row.get("size")),

@@ -80,6 +80,8 @@ def provision(prefix, live):
     }
     if live:
         items[f"{prefix} Owner"]["totp_secret"] = pyotp.random_base32()
+    else:
+        items[f"{prefix} AI"] = {"openai_key": "UNSET", "alert_webhook": "UNSET"}
     for key, title in provider_items(prefix, live).items():
         items.setdefault(title, {})[key] = "UNSET"
     for title, values in items.items():
@@ -112,6 +114,9 @@ def bootstrap(prefix, live):
             values[key] = read_field(title, key)
             if not values[key]:
                 raise SystemExit(f"Missing {title}/{key}")
+    for switch, key in (("AI_ENABLED", "openai_key"), ("ALERTS_ENABLED", "alert_webhook")):
+        if not live and os.getenv(switch) == "enabled":
+            values[key] = read_field(f"{prefix} AI", key)
     distribute(values)
 
 
@@ -120,7 +125,11 @@ def distribute(values):
     for service, uid, fields in [
         ("db", 70, ["db_password"]),
         ("web", 10001, ["db_password", "session_key", "owner_hash", "totp_secret"]),
-        ("worker", 10001, ["db_password", "ibkr_account", "massive_key"]),
+        (
+            "worker",
+            10001,
+            ["db_password", "ibkr_account", "massive_key", "openai_key", "alert_webhook"],
+        ),
     ]:
         for field in fields:
             path = Path("/out", service, field)
