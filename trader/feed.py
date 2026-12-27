@@ -1,0 +1,569 @@
+"""Web API subscription supervisor, recording and frozen observation evidence."""
+
+import hashlib
+import io
+import json
+import os
+import re
+import time
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from queue import Full, Queue
+from threading import Thread
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+from psycopg.types.json import Jsonb
+
+from . import config, db, feed_stream, history, qualification, strategy
+from .broker import BrokerError
+from .qualification import baseline
+from .storage import HistoryError, Store
+
+__all__ = ["SCHEMA", "bars", "baseline", "qualify", "run", "snapshot", "symbols"]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS feed_plans(
+  mapping text PRIMARY KEY, frozen timestamptz NOT NULL DEFAULT clock_timestamp(),
+  definition jsonb NOT NULL);
+CREATE TABLE IF NOT EXISTS feed_state(
+  singleton boolean PRIMARY KEY DEFAULT true CHECK(singleton), mapping text REFERENCES feed_plans,
+  epoch bigint NOT NULL, updated timestamptz NOT NULL DEFAULT clock_timestamp(),
+  status text NOT NULL, message text NOT NULL, quotes jsonb NOT NULL);
+CREATE TABLE IF NOT EXISTS feed_minutes(
+  mapping text REFERENCES feed_plans, symbol text NOT NULL, at timestamptz NOT NULL,
+  op numeric NOT NULL, hi numeric NOT NULL, lo numeric NOT NULL, cl numeric NOT NULL,
+  volume numeric NOT NULL, vwap numeric NOT NULL, complete boolean NOT NULL,
+  epoch bigint NOT NULL, archive text, PRIMARY KEY(mapping,symbol,at));
+CREATE INDEX IF NOT EXISTS feed_by_time ON feed_minutes(mapping,at);
+CREATE TABLE IF NOT EXISTS feed_subscriptions(
+  sent timestamptz DEFAULT clock_timestamp(), conid text NOT NULL);
+CREATE INDEX IF NOT EXISTS feed_pacing ON feed_subscriptions(sent);
+CREATE TABLE IF NOT EXISTS feed_incidents(
+  mapping text REFERENCES feed_plans, at timestamptz DEFAULT clock_timestamp(),
+  detail text NOT NULL);
+CREATE TABLE IF NOT EXISTS feed_reviews(
+  mapping text REFERENCES feed_plans, at timestamptz DEFAULT clock_timestamp(),
+  report jsonb NOT NULL, PRIMARY KEY(mapping,at));
+"""
+
+BENCHMARKS = {"SPY", "QQQ", "DIA", "IWM"}
+MAX_ARCHIVE = 32_000_000
+
+
+def symbols() -> dict[str, str]:
+    raw = os.getenv("FEED_CONIDS", "").strip()
+    result = {}
+    if raw:
+        for pair in raw.split(","):
+            symbol, _, contract = pair.strip().partition(":")
+            if (
+                not re.fullmatch(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,5})?", symbol)
+                or not re.fullmatch(r"[1-9][0-9]{0,11}", contract)
+                or symbol in result
+                or contract in result.values()
+                or len(result) >= 85
+            ):
+                raise ValueError("Configure up to 85 unique SYMBOL:conid pairs.")
+            result[symbol] = contract
+    return result
+
+
+def _plan():
+    start = os.getenv("FEED_START")
+    multiplier = os.getenv("FEED_VOLUME_MULTIPLIER", "1")
+    if multiplier not in ("1", "100"):
+        raise ValueError("Set the verified IBKR volume multiplier to 1 or 100.")
+    return {
+        "version": "ibkr-smd-7762-v1",
+        "strategy": strategy.VERSION,
+        "profile": config.PROFILE,
+        "sectors": os.getenv("SECTORS", ""),
+        "store": config.STORE_ID,
+        "thresholds": qualification.THRESHOLDS,
+        "reference": qualification.REFERENCE,
+        "contracts": symbols(),
+        "multiplier": int(multiplier),
+        "units_confirmed": bool(os.getenv("FEED_VOLUME_MULTIPLIER")),
+        "dates": qualification.cohort(date.fromisoformat(start)) if start else [],
+    }
+
+
+def _freeze(conn, plan):
+    mapping = history._hash(history._json(plan))
+    conn.execute(
+        "INSERT INTO feed_plans(mapping,definition) VALUES(%s,%s) ON CONFLICT DO NOTHING",
+        (mapping, Jsonb(plan)),
+    )
+    return mapping
+
+
+def bars(conn, symbol: str, session: date):
+    bounds = qualification.window(session)
+    if not bounds:
+        return []
+    return conn.execute(
+        """
+        SELECT at,op AS open,hi AS high,lo AS low,cl AS close,volume,vwap,complete,archive,epoch
+        FROM feed_minutes WHERE mapping=(SELECT mapping FROM feed_state)
+        AND symbol=%s AND at >= %s AND at < %s ORDER BY at""",
+        (symbol, *bounds),
+    ).fetchall()
+
+
+def _display(conn, state, now):
+    today = now.astimezone(history.NY).date()
+    bounds = qualification.window(today)
+    summary = {}
+    count = 0
+    if bounds and bounds[0] < now:
+        count = int((min(bounds[1], now) - bounds[0]).total_seconds() // 60)
+        summary = {
+            r["symbol"]: r
+            for r in conn.execute(
+                """
+            SELECT symbol, count(*) AS covered, sum(volume*vwap)/nullif(sum(volume),0) AS vwap
+            FROM feed_minutes WHERE mapping=%s AND at >=%s AND at <%s AND complete GROUP BY symbol""",
+                (state["mapping"], *bounds),
+            )
+        }
+    rows = []
+    for symbol, conid in state["definition"]["contracts"].items():
+        quote = state["quotes"].get(symbol, {})
+        at = quote.get("at")
+        age = (now - datetime.fromisoformat(at)).total_seconds() if at else None
+        day = summary.get(symbol)
+        rows.append(
+            {
+                "symbol": symbol,
+                "conid": conid,
+                "bid": quote.get("bid"),
+                "ask": quote.get("ask"),
+                "last": quote.get("last"),
+                "at": at,
+                "realtime": bool(quote.get("realtime")),
+                "fresh": bool(
+                    state["status"] == "streaming"
+                    and quote.get("realtime")
+                    and age is not None
+                    and 0 <= age <= feed_stream.MAX_AGE
+                    and Decimal(quote["ask"]) >= Decimal(quote["bid"])
+                ),
+                "age_seconds": round(age, 3) if age is not None else None,
+                "coverage": (day["covered"] if day else 0) / count if count else None,
+                "vwap": str(day["vwap"]) if day and day["vwap"] else None,
+            }
+        )
+    return rows
+
+
+def snapshot(conn) -> dict:
+    state = conn.execute("""
+        SELECT f.*, p.definition, c.epoch AS active_epoch, c.broker_status,c.store,
+          c.heartbeat>clock_timestamp()-interval '45 seconds' AS healthy,
+          r.report,r.at AS reviewed FROM feed_state f
+        JOIN feed_plans p USING(mapping) CROSS JOIN control c
+        LEFT JOIN LATERAL (SELECT report,at FROM feed_reviews WHERE mapping=f.mapping
+                          ORDER BY at DESC LIMIT 1) r ON true""").fetchone()
+    if not state:
+        return {
+            "status": "disabled",
+            "message": "Feed not configured.",
+            "symbols": [],
+            "mapping": "",
+            "qualification": qualification.blank("No frozen feed mapping."),
+        }
+    now = datetime.now(UTC)
+    if state["status"] in ("streaming", "connecting") and (
+        state["epoch"] != state["active_epoch"]
+        or state["broker_status"] != "connected"
+        or not state["healthy"]
+        or now - state["updated"] > timedelta(seconds=10)
+    ):
+        state.update(status="waiting", message="Feed session stale or disconnected.", quotes={})
+    report = state["report"] or qualification.blank("Waiting for compatibility review.")
+    if report["status"] == "Pass":
+        if not (state["store"] or {}).get("ready"):
+            report.update(status="Inconclusive", reason="Recording store unavailable.")
+        elif now - state["reviewed"] > timedelta(minutes=30):
+            report.update(status="Inconclusive", reason="Compatibility review has expired.")
+    return {
+        "status": state["status"],
+        "message": state["message"],
+        "mapping": state["mapping"],
+        "symbols": _display(conn, state, now),
+        "qualification": report,
+    }
+
+
+def _state(conn, mapping, epoch, status, message, quotes=None):
+    conn.execute(
+        """
+        INSERT INTO feed_state(mapping,epoch,status,message,quotes) VALUES(%s,%s,%s,%s,%s)
+        ON CONFLICT(singleton) DO UPDATE SET mapping=excluded.mapping, epoch=excluded.epoch,
+        updated=clock_timestamp(), status=excluded.status,message=excluded.message,
+        quotes=excluded.quotes""",
+        (mapping, epoch, status, message, Jsonb(quotes or {})),
+    )
+
+
+def _incident(conn, mapping, reason):
+    conn.execute("INSERT INTO feed_incidents(mapping,detail) VALUES(%s,%s)", (mapping, reason))
+    db.audit(conn, "feed.interruption", reason)
+
+
+def _archive(mapping, stamp, rows):
+    """One immutable raw Parquet revision per closed minute batch."""
+    destination = Store(config.ROOT, config.STORE_ID)
+    output = io.BytesIO()
+    packets = [event for _, minute in rows for event in minute.events]
+    # Preserve sparse updates exactly as received within the field allowlist.
+    table = pa.table({"event": [history._json(event) for event in packets]})
+    pq.write_table(
+        table.replace_schema_metadata({b"mapping": mapping.encode()}), output, compression="zstd"
+    )
+    data = output.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    if len(data) > MAX_ARCHIVE or not packets:
+        raise HistoryError("Invalid recording size.")
+    day = stamp.astimezone(history.NY).date().isoformat()
+    key = f"market-data/ibkr/smd/date={day}/{digest}.parquet"
+    manifest = history._json(
+        {
+            "sha256": digest,
+            "key": key,
+            "mapping": mapping,
+            "minute": stamp.isoformat(),
+            "rows": len(packets),
+            "bytes": len(data),
+        }
+    )
+    with destination.writer():
+        destination.reserve(len(data) + len(manifest) + 200_000)
+        destination.publish(key, data)
+        destination.publish(f"manifests/ibkr/{digest}.json", manifest)
+    return digest
+
+
+def _recorder(queue):
+    while True:
+        mapping, stamp, rows = queue.get()
+        try:
+            digest = _archive(mapping, stamp, rows)
+            with db.connect() as conn:
+                conn.execute(
+                    """UPDATE feed_minutes SET archive=%s
+                    WHERE mapping=%s AND at=%s AND symbol=ANY(%s) AND archive IS NULL""",
+                    (digest, mapping, stamp, [symbol for symbol, _ in rows]),
+                )
+        except Exception:  # noqa: BLE001 - archive errors must not stop the stream
+            with db.connect() as conn:
+                _incident(conn, mapping, "Missing IBKR recording. Verify shared storage.")
+
+
+def _persist(conn, mapping, epoch, queue, closed):
+    batches = {}
+    for symbol, minute in closed:
+        if minute.open is None:
+            continue
+        inserted = conn.execute(
+            """
+            INSERT INTO feed_minutes(mapping,symbol,at,epoch,op,hi,lo,cl,volume,vwap,complete)
+            VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+            (mapping, symbol, minute.at, epoch, *minute.values()),
+        ).rowcount
+        if inserted:
+            batches.setdefault(minute.at, []).append((symbol, minute))
+    # Archival must not race a rollback or hold a broker transaction during disk I/O.
+    conn.commit()
+    for stamp, rows in batches.items():
+        try:
+            queue.put_nowait((mapping, stamp, rows))
+        except Full:
+            _incident(conn, mapping, "Recording backlog. Observation evidence incomplete.")
+            conn.commit()
+
+
+def _ordered(contracts, broker):
+    held = {row["symbol"] for key in ("positions", "orders") for row in broker.get(key, [])}
+    return sorted(contracts, key=lambda s: (s not in held, s not in BENCHMARKS))
+
+
+def _paced(conn, conid):
+    count = conn.execute("""SELECT count(*) AS n FROM feed_subscriptions
+        WHERE sent > clock_timestamp() - interval '600 seconds'""").fetchone()["n"]
+    if count >= 60:
+        conn.commit()
+        return False
+    # The sole stream owner reserves the slot before sending a subscription.
+    conn.execute("INSERT INTO feed_subscriptions(conid) VALUES(%s)", (conid,))
+    conn.commit()
+    return True
+
+
+def _connected(state):
+    if not state["worker_online"] or state["broker_status"] != "connected" or not state["broker"]:
+        return False
+    synced = datetime.fromisoformat(state["broker"]["synced_at"])
+    return timedelta(0) <= datetime.now(UTC) - synced < timedelta(seconds=90)
+
+
+def _listen(conn, mapping, plan, state, queue):
+    epoch = state["epoch"]
+    contracts = plan["contracts"]
+    books = {
+        conid: feed_stream.Book(symbol, conid, plan["multiplier"])
+        for symbol, conid in contracts.items()
+    }
+    pending = _ordered(contracts, state["broker"])
+    _state(
+        conn, mapping, epoch, "connecting", "Connecting to the authenticated Client Portal stream."
+    )
+    conn.commit()
+    next_check = next_subscribe = 0.0
+    next_tickle = time.monotonic() + 45
+    closed = []
+    day = None
+    window = None
+    with feed_stream.stream(config.GATEWAY, config.PIN) as socket:
+        while True:
+            tick = time.monotonic()
+            now = datetime.now(UTC)
+            if tick >= next_check:
+                state = db.control(conn)
+                if state["epoch"] != epoch or not _connected(state):
+                    _state(
+                        conn, mapping, epoch, "waiting", "Waiting for a verified IBKR connection."
+                    )
+                    _incident(conn, mapping, "Broker session disconnected or superseded.")
+                    conn.commit()
+                    return
+                if now.astimezone(history.NY).date() != day:
+                    day = now.astimezone(history.NY).date()
+                    window = qualification.window(day)
+                for book in books.values():
+                    if book.current and now >= book.current.at + timedelta(seconds=63):
+                        closed.append(book.close())
+                quotes = {book.symbol: book.quote() for book in books.values()}
+                ready = sum(row["realtime"] for row in quotes.values())
+                message = f"{ready}/{len(books)} real-time contracts verified."
+                if pending:
+                    message += f" {len(pending)} awaiting paced subscription."
+                if not queue.empty():
+                    message += f" {queue.qsize()} recordings pending."
+                _state(conn, mapping, epoch, "streaming", message, quotes)
+                _persist(conn, mapping, epoch, queue, closed)
+                closed.clear()
+                next_check = tick + 0.5
+            if pending and tick >= next_subscribe:
+                conid = contracts[pending[0]]
+                if _paced(conn, conid):
+                    socket.send(feed_stream.subscribe(conid))
+                    pending.pop(0)
+                    next_subscribe = tick + 0.25
+                else:
+                    next_subscribe = tick + 5
+            if tick >= next_tickle:
+                socket.send("tic")
+                next_tickle = tick + 45
+            try:
+                packet = feed_stream.decode(socket.recv(timeout=0.25))
+            except TimeoutError:
+                continue
+            topic = packet.get("topic", "")
+            if not topic.startswith("smd+"):
+                continue
+            book = books.get(topic[4:])
+            if book is None:
+                continue
+            minute = book.update(packet, datetime.now(UTC), window)
+            if minute:
+                closed.append(minute)
+
+
+def _recorded(store, mapping, stamp, digest):
+    if not digest or not history.DIGEST.fullmatch(digest):
+        return False
+    day = stamp.astimezone(history.NY).date()
+    key = f"market-data/ibkr/smd/date={day}/{digest}.parquet"
+    publication = json.loads(store.read(f"manifests/ibkr/{digest}.json", 65536))
+    return (
+        publication["mapping"] == mapping
+        and publication["sha256"] == digest
+        and publication["key"] == key
+        and datetime.fromisoformat(publication["minute"]) == stamp
+        and history._hash(store.read(key, MAX_ARCHIVE)) == digest
+    )
+
+
+def _day(conn, store, mapping, plan, session, issues, checked):
+    day = session.isoformat()
+    bounds = qualification.window(session)
+    disruption = conn.execute(
+        """SELECT count(*) AS n FROM feed_incidents
+        WHERE mapping=%s AND at >=%s AND at <%s""",
+        (mapping, *bounds),
+    ).fetchone()["n"]
+    conn.commit()
+    if disruption:
+        issues.add("Interrupted subscription or recording")
+    for symbol in plan["contracts"]:
+        live = bars(conn, symbol, session)
+        conn.commit()
+        try:
+            revision, ref = qualification.reference(store, symbol, session)
+        except FileNotFoundError:
+            issues.add("Missing unadjusted Massive minute data")
+            yield (
+                {
+                    "date": day,
+                    "symbol": symbol,
+                    "expected": 0,
+                    "observed": 0,
+                    "signals": 0,
+                    "matched": 0,
+                    "valid": False,
+                    "close_bps": None,
+                    "volume_pct": None,
+                    "vwap_bps": None,
+                    "missing_reference": True,
+                },
+                [],
+                [],
+            )
+            continue
+        if not live:
+            issues.add("No IBKR recording for one or more sessions")
+        for row in live:
+            digest = row["archive"]
+            if digest not in checked:
+                try:
+                    checked[digest] = _recorded(store, mapping, row["at"], digest)
+                except FileNotFoundError:
+                    checked[digest] = False
+            if not checked[digest]:
+                issues.add("Missing or unverified raw recordings")
+        result, close, vwap = qualification.compare(symbol, session, live, ref, revision)
+        result["interruptions"] = disruption
+        if not result["valid"]:
+            issues.add("Incomplete reference, volume or VWAP evidence")
+        yield result, close, vwap
+
+
+def qualify(conn):
+    """Run off the HTTP path. Caller owns a dedicated background connection."""
+    frozen = conn.execute(
+        """SELECT p.* FROM feed_plans p JOIN feed_state USING(mapping)"""
+    ).fetchone()
+    conn.commit()
+    if not frozen or not frozen["definition"]["dates"]:
+        return qualification.blank("Set FEED_START before the first observation session.")
+    mapping = frozen["mapping"]
+    plan = frozen["definition"]
+    first = date.fromisoformat(plan["dates"][0])
+    today = datetime.now(history.NY).date()
+    sessions = [date.fromisoformat(day) for day in plan["dates"] if day < today.isoformat()]
+    if not sessions:
+        return qualification.blank("Waiting for the first frozen session to finish.")
+    issues = set()
+    if frozen["frozen"] >= qualification.window(first)[0]:
+        issues.add("Plan frozen after observation began")
+    if not plan["units_confirmed"]:
+        issues.add("Confirm the 7762 volume multiplier")
+    symbols = set(plan["contracts"])
+    if not symbols & BENCHMARKS or len(symbols) < 3:
+        issues.add("Include a benchmark and at least two other contracts")
+    store = Store(config.ROOT, config.STORE_ID)
+    days, closes, vwaps, checked = [], [], [], {}
+    for session in sessions:
+        for day, close, vwap in _day(conn, store, mapping, plan, session, issues, checked):
+            days.append(day)
+            closes.extend(close)
+            vwaps.extend(vwap)
+    report = qualification.summarize(days, closes, vwaps, len(sessions), len(symbols), issues)
+    report["dates"] = plan["dates"]
+    report["mapping"] = mapping
+    report["strategy"] = plan["strategy"]
+    report["weighting"] = "IBKR sampled prices weighted by 7762 deltas vs Massive minute VWAP"
+    if report["status"] == "Pass":
+        # Revalidate on the latest completed full session after the frozen cohort.
+        last = sessions[-1]
+        for day in reversed(history._sessions(max(last, today - timedelta(days=14)), today)):
+            session = date.fromisoformat(day)
+            if session <= last or session >= today:
+                continue
+            start, end = qualification.window(session)
+            if end - start != timedelta(minutes=390):
+                continue
+            drift = list(_day(conn, store, mapping, plan, session, issues, checked))
+            report["monitor"] = [row for row, _, _ in drift]
+            if issues or any(
+                row["expected"] != row["observed"]
+                or row["divergent"]
+                or row["close_bps"] > plan["thresholds"]["close_bps"]
+                or row["vwap_bps"] > plan["thresholds"]["vwap_bps"]
+                or abs(row["volume_pct"]) > plan["thresholds"]["volume_pct"]
+                for row, _, _ in drift
+            ):
+                report.update(
+                    status="Inconclusive", reason="Review latest session for drift or missing data."
+                )
+            break
+    return report
+
+
+def _monitor(mapping):
+    while True:
+        try:
+            with db.connect() as conn:
+                report = qualify(conn)
+        except Exception:  # noqa: BLE001 - do not leak drive paths or raw provider data
+            report = qualification.blank("Check recording store, reference coverage and checksums.")
+        with db.connect() as conn:
+            conn.execute(
+                "INSERT INTO feed_reviews(mapping,report) VALUES(%s,%s)", (mapping, Jsonb(report))
+            )
+        time.sleep(600)
+
+
+def run():
+    """Run alongside the broker supervisor. Never authorise orders."""
+    with db.connect() as conn:
+        if not conn.execute("SELECT pg_try_advisory_lock(8104) AS owned").fetchone()["owned"]:
+            raise RuntimeError("Another market data worker is active")
+        try:
+            plan = _plan()
+        except (ValueError, HistoryError):
+            mapping = _freeze(conn, {"contracts": {}, "error": True})
+            _state(
+                conn, mapping, 0, "error", "Check FEED_CONIDS, FEED_START and volume multiplier."
+            )
+            return
+        mapping = _freeze(conn, plan)
+        if not plan["contracts"]:
+            _state(conn, mapping, 0, "disabled", "Configure FEED_CONIDS on the worker.")
+            return
+        _state(conn, mapping, 0, "waiting", "Waiting for a verified IBKR connection.")
+        conn.commit()
+        queue = Queue(maxsize=32)
+        Thread(target=_recorder, args=(queue,), daemon=True).start()
+        Thread(target=_monitor, args=(mapping,), daemon=True).start()
+        while True:
+            state = db.control(conn)
+            conn.commit()
+            if not _connected(state):
+                time.sleep(2)
+                continue
+            try:
+                _listen(conn, mapping, plan, state, queue)
+            except Exception as error:  # noqa: BLE001 - isolate the stream and redact provider errors
+                conn.rollback()
+                reason = (
+                    str(error)
+                    if isinstance(error, BrokerError)
+                    else "IBKR stream unavailable. Verify login, TLS and data permissions."
+                )
+                _state(conn, mapping, state["epoch"], "error", reason)
+                _incident(conn, mapping, reason)
+                conn.commit()
+                time.sleep(10)
