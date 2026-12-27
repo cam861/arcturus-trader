@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS paper_intents (
     protected integer NOT NULL DEFAULT 0, pending integer NOT NULL, legs jsonb NOT NULL DEFAULT '{}',
     last_sync timestamptz, problem text
 );
+ALTER TABLE paper_intents ADD COLUMN IF NOT EXISTS target_reached timestamptz;
 CREATE UNIQUE INDEX IF NOT EXISTS paper_symbol_lock ON paper_intents (symbol)
     WHERE status NOT IN ('void','closed');
 CREATE TABLE IF NOT EXISTS paper_actions (
@@ -314,7 +315,10 @@ def _capacity(conn, current, candidate, exclude=None):
     for p in s["positions"]:
         symbol = p["symbol"]
         require(
-            symbol in sectors and p["currency"] == "USD" and number(p["quantity"]) > 0,
+            symbol in sectors
+            and sectors[symbol].strip().lower() not in ("", "unknown", "n/a", "none")
+            and p["currency"] == "USD"
+            and number(p["quantity"]) > 0,
             "External exposure lacks verified sector, currency or direction.",
         )
         symbols.add(symbol)
@@ -486,9 +490,7 @@ def _capture_legs(order, snapshot, ids):
             "price": item.get("stop_price"),
             "type": item.get("type"),
         }
-    for name, leg in legs.items():
-        require(name in seen or _terminal(leg["status"]), "Working order missing. Inspect IBKR.")
-    return legs
+    return legs, seen
 
 
 def _capture_fills(conn, order, current, ids):
@@ -539,14 +541,16 @@ def _review(conn, current, order, synced):
     for action in actions.values():
         ids.update(action["ids"])
     s = current["broker"]
-    legs = _capture_legs(order, s, ids)
+    legs, seen = _capture_legs(order, s, ids)
     # Preserve a positively identified pending parent even if its child or a fill is
     # absent. Stop can cancel that Buy without guessing ownership of any Sell.
-    if "entry" in legs and not _terminal(legs["entry"]["status"]):
+    if "entry" in seen and not _terminal(legs["entry"]["status"]):
         conn.execute(
             """UPDATE paper_intents SET legs=%s, pending=%s, last_sync=%s WHERE id=%s""",
             (Jsonb(legs), legs["entry"]["remaining"], synced, order["id"]),
         )
+    for name, leg in legs.items():
+        require(name in seen or _terminal(leg["status"]), "Working order missing. Inspect IBKR.")
     totals = _capture_fills(conn, order, current, ids)
     require("entry" in legs and "stop" in legs, "Bracket not confirmed. Inspect IBKR immediately.")
     require(
@@ -673,7 +677,20 @@ def reconcile(conn, current):
                 )
                 for o in current["broker"]["orders"]
             )
-            if not increased:
+            incoming = {
+                trade["execution_id"]
+                for trade in current["broker"]["fills"]
+                if trade.get("order_id") in known
+                or trade.get("client_ref") in {reference(order["id"], leg) for leg in order["legs"]}
+            }
+            if not increased and not incoming:
+                continue
+            if not increased and incoming <= {
+                row["execution_id"]
+                for row in conn.execute(
+                    "SELECT execution_id FROM paper_fills WHERE intent=%s", (order["id"],)
+                )
+            }:
                 continue
         try:
             require(
@@ -715,8 +732,12 @@ def _plan(order):
         legs.get("entry", {}).get("status"),
         legs.get("stop", {}).get("status"),
         order["held"],
-        halted=bool(order["stopped"] or order["problem"]),
-        flattening=order["flattening"],
+        halted=bool(
+            order["stopped"]
+            or order["problem"]
+            or datetime.now(UTC) >= instant(order["candidate"]["expires_at"])
+        ),
+        flattening=bool(order["flattening"] or order["target_reached"]),
         exit_seen="exit" in legs,
     )
 
@@ -934,5 +955,29 @@ def tick(guard, account):
                 identifier = order["id"]
                 break
         else:
+            # Protective actions and entry cancellation always take priority. A target
+            # crossing is durable so a reconnect cannot strand a half-finished unwind.
+            from . import engine
+
+            for order in active:
+                if (
+                    order["status"] != "protected"
+                    or order["problem"]
+                    or order["target_reached"]
+                    or order["account_digest"] != current["account_digest"]
+                    or not order["candidate"].get("target")
+                ):
+                    continue
+                quote = engine.quote(guard, order["symbol"])
+                if (
+                    quote
+                    and str(quote["conid"]) == str(order["candidate"]["conid"])
+                    and number(quote["bid"]) >= number(order["candidate"]["target"])
+                ):
+                    guard.execute(
+                        "UPDATE paper_intents SET target_reached=clock_timestamp() WHERE id=%s",
+                        (order["id"],),
+                    )
+                    _event(guard, order, "target", quote=quote)
             return
     _dispatch(guard, account, identifier, kind)
