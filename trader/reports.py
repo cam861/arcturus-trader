@@ -104,6 +104,7 @@ def summary(days, trades, charges, book):
                 "mapping": d["mapping"],
                 "strategy": d["strategy"],
                 "cohort": cohort(d),
+                "complete_feed": d["complete"],
                 "gross_aud": text(sum(results) + sum(t["fees_aud"] for t in closed))
                 if not unresolved and d["complete"]
                 else None,
@@ -177,6 +178,23 @@ def reconcile(conn, start, end, digest):
     return result
 
 
+def coverage(conn, mapping, window):
+    # A connected but unentitled feed must never count as a no-trade day.
+    expected = int((window[1] - window[0]).total_seconds() // 60)
+    observed = conn.execute(
+        """SELECT count(*) AS symbols, min(minutes) AS minimum FROM (
+            SELECT c.symbol,count(m.at) AS minutes
+            FROM feed_plans p CROSS JOIN LATERAL jsonb_object_keys(p.definition->'contracts') AS c(symbol)
+            LEFT JOIN feed_minutes m ON m.mapping=p.mapping AND m.symbol=c.symbol
+                AND m.at >=%s AND m.at <%s AND m.complete AND m.archive IS NOT NULL
+            WHERE p.mapping=%s
+            GROUP BY c.symbol
+        ) AS counts""",
+        (*window, mapping),
+    ).fetchone()
+    return observed["symbols"] > 0 and observed["minimum"] == expected
+
+
 def build(conn, start, end):
     current = db.control(conn)
     result = {
@@ -203,6 +221,7 @@ def build(conn, start, end):
             and (window[1] - day["last_seen"]).total_seconds() <= 60
             and (day["opened"] - window[0]).total_seconds() <= 60
             and not day["interrupted"]
+            and coverage(conn, day["mapping"], window)
         )
     result["decisions"] = conn.execute(
         """SELECT id,at,session,symbol,portfolio,verdict,reason,latency_ms,cost_usd::text,

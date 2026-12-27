@@ -116,3 +116,16 @@ def test_unknown_sessions_are_not_zero_returns():
     assert reports.interval([]) == reports.interval([D(0)]) == (None, None)
     assert reports.interval([D(2)] * 60) == (120, 120)
     assert reports.compare([], "C", "B")["net_aud"] is None
+
+
+def test_pairing_omits_unavailable_sessions_and_separates_cohorts():
+    days = [
+        {"cohort": "1", "session": day, "portfolio": book, "net_aud": pnl}
+        for day in range(3)
+        for book, pnl in [("B", "0"), ("C", None if day == 2 else "1")]
+    ]
+    result = reports.compare(days, "C", "B")
+    assert result["sessions"] == 2 and result["net_aud"] == "2"
+    assert result["low_aud"] == result["high_aud"] == "2"
+    days[-1]["cohort"] = "2"
+    assert reports.compare(days, "C", "B")["net_aud"] is None
