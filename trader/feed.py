@@ -79,6 +79,7 @@ def _plan():
         "strategy": strategy.VERSION,
         "profile": config.PROFILE,
         "sectors": os.getenv("SECTORS", ""),
+        "benchmark": os.getenv("BENCHMARK", "SPY"),
         "store": config.STORE_ID,
         "thresholds": qualification.THRESHOLDS,
         "reference": qualification.REFERENCE,
@@ -187,6 +188,22 @@ def snapshot(conn) -> dict:
             report.update(status="Inconclusive", reason="Recording store unavailable.")
         elif now - state["reviewed"] > timedelta(minutes=30):
             report.update(status="Inconclusive", reason="Compatibility review has expired.")
+        else:
+            window = qualification.window(now.astimezone(history.NY).date())
+            if (
+                window
+                and conn.execute(
+                    """
+                SELECT 1 FROM feed_incidents WHERE mapping=%s AND at BETWEEN %s AND %s
+                UNION ALL SELECT 1 FROM feed_minutes WHERE mapping=%s AND at >=%s
+                   AND ((archive IS NULL AND at < clock_timestamp()-interval '2 minutes')
+                        OR NOT complete) LIMIT 1""",
+                    (state["mapping"], *window, state["mapping"], window[0]),
+                ).fetchone()
+            ):
+                report.update(
+                    status="Inconclusive", reason="Gap in current-session recording or stream."
+                )
     return {
         "status": state["status"],
         "message": state["message"],
@@ -286,7 +303,8 @@ def _persist(conn, mapping, epoch, queue, closed):
 
 def _ordered(contracts, broker):
     held = {row["symbol"] for key in ("positions", "orders") for row in broker.get(key, [])}
-    return sorted(contracts, key=lambda s: (s not in held, s not in BENCHMARKS))
+    benchmarks = BENCHMARKS | {os.getenv("BENCHMARK", "SPY")}
+    return sorted(contracts, key=lambda s: (s not in held, s not in benchmarks))
 
 
 def _paced(conn, conid):
@@ -456,7 +474,7 @@ def qualify(conn):
         """SELECT p.* FROM feed_plans p JOIN feed_state USING(mapping)"""
     ).fetchone()
     conn.commit()
-    if not frozen or not frozen["definition"]["dates"]:
+    if not frozen or not frozen["definition"].get("dates"):
         return qualification.blank("Set FEED_START before the first observation session.")
     mapping = frozen["mapping"]
     plan = frozen["definition"]
@@ -471,7 +489,7 @@ def qualify(conn):
     if not plan["units_confirmed"]:
         issues.add("Confirm the 7762 volume multiplier")
     symbols = set(plan["contracts"])
-    if not symbols & BENCHMARKS or len(symbols) < 3:
+    if plan["benchmark"] not in symbols or len(symbols) < 3:
         issues.add("Include a benchmark and at least two other contracts")
     store = Store(config.ROOT, config.STORE_ID)
     days, closes, vwaps, checked = [], [], [], {}
@@ -520,9 +538,22 @@ def _monitor(mapping):
         except Exception:  # noqa: BLE001 - do not leak drive paths or raw provider data
             report = qualification.blank("Check recording store, reference coverage and checksums.")
         with db.connect() as conn:
-            conn.execute(
-                "INSERT INTO feed_reviews(mapping,report) VALUES(%s,%s)", (mapping, Jsonb(report))
-            )
+            if conn.execute("SELECT mapping FROM feed_state").fetchone()["mapping"] != mapping:
+                return
+            latest = conn.execute(
+                "SELECT at,report FROM feed_reviews WHERE mapping=%s ORDER BY at DESC LIMIT 1",
+                (mapping,),
+            ).fetchone()
+            if latest and report == latest["report"]:
+                conn.execute(
+                    "UPDATE feed_reviews SET at=clock_timestamp() WHERE mapping=%s AND at=%s",
+                    (mapping, latest["at"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO feed_reviews(mapping,report) VALUES(%s,%s)",
+                    (mapping, Jsonb(report)),
+                )
         time.sleep(600)
 
 
@@ -533,6 +564,7 @@ def run():
             raise RuntimeError("Another market data worker is active")
         try:
             plan = _plan()
+            plan["account"] = db.control(conn).get("account_digest")
         except (ValueError, HistoryError):
             mapping = _freeze(conn, {"contracts": {}, "error": True})
             _state(

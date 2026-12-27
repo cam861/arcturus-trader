@@ -1,7 +1,9 @@
 """Pinned historical features and IBKR/Massive observation compatibility."""
 
+import json
 from datetime import date, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from math import ceil
 
 from . import config, history
@@ -27,6 +29,7 @@ REFERENCE = {
 }
 
 
+@lru_cache(maxsize=128)
 def window(session: date):
     calendar = history._calendar()
     day = session.isoformat()
@@ -49,8 +52,6 @@ def cohort(start: date) -> list[str]:
 
 
 def reference(store: Store, symbol: str, session: date):
-    import json
-
     dataset = {**REFERENCE, "symbol": symbol}
     day = session.isoformat()
     entry = json.loads(store.read(history._coverage(dataset, day), history.MAX_MANIFEST))
@@ -67,6 +68,23 @@ def contiguous(rows, opened, minutes: int) -> bool:
     )
 
 
+@lru_cache(maxsize=1800)
+def _volume_curve(root, store_id, symbol, session, revision, stamp):
+    """Cache only verified volume prefixes. A changed object invalidates the key."""
+    digest, rows = reference(Store(root, store_id), symbol, session)
+    if digest != revision:
+        raise HistoryError("Reference revision changed during baseline read.")
+    opened, _ = window(session)
+    cumulative = Decimal(0)
+    totals = []
+    for index, row in enumerate(rows):
+        if row["at"] != opened + timedelta(minutes=index):
+            break
+        cumulative += row["volume"]
+        totals.append(cumulative)
+    return tuple(totals)
+
+
 def baseline(symbol: str, session: date, minutes: int) -> dict:
     """Use only the prior 20 sessions. A missing session cannot advance the window."""
     volumes = []
@@ -80,15 +98,29 @@ def baseline(symbol: str, session: date, minutes: int) -> dict:
         for day in prior[-20:]:
             when = date.fromisoformat(day)
             try:
-                digest, rows = reference(store, symbol, when)
+                dataset = {**REFERENCE, "symbol": symbol}
+                entry = json.loads(
+                    store.read(history._coverage(dataset, day), history.MAX_MANIFEST)
+                )
+                digest = entry["sha256"]
+                if not history.DIGEST.fullmatch(digest) or entry["date"] != day:
+                    raise HistoryError("Invalid historical revision.")
+                info = store._path(history._part("minute", day, digest)).lstat()
+                curve = _volume_curve(
+                    config.ROOT,
+                    config.STORE_ID,
+                    symbol,
+                    when,
+                    digest,
+                    (info.st_ino, info.st_ctime_ns, info.st_size),
+                )
             except FileNotFoundError:
                 continue
-            first = rows[:minutes]
-            if contiguous(first, window(when)[0], minutes):
+            if len(curve) >= minutes:
                 dates.append(day)
                 revisions.append(digest)
-                volumes.append(sum(r["volume"] for r in first))
-    except (HistoryError, OSError, KeyError, ValueError):
+                volumes.append(curve[minutes - 1])
+    except (HistoryError, OSError, KeyError, ValueError, TypeError):
         return {"samples": 0, "dates": [], "volume": None, "revisions": []}
     return {
         "samples": len(volumes),
