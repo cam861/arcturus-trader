@@ -1,6 +1,6 @@
 # Massive history UAT
 
-Confirm that your existing subscription permits the requested historical US stock bars, local retention and private export. Set the Massive key in the configured 1Password vault. The worker uses Bearer authentication over TLS to `api.massive.com`. No plan changes, paid quotes or purchase calls are supported.
+Confirm that your existing subscription permits the requested historical US stock bars, local retention and private export. For paper UAT use the `Massive` item and field `massive_key` in the configured 1Password vault. Live observation uses `Arcturus Trader Live Providers/massive_key` in its own vault. The worker uses Bearer authentication over TLS to `api.massive.com`. No plan changes, paid quotes or purchase calls are supported.
 
 ## Register the data directory once
 

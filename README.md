@@ -26,7 +26,16 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    |---|---|
    | Arcturus Trader Paper Owner | Generated console `password` and Argon2id `owner_hash`. Keep the pair in sync. |
    | Arcturus Trader Paper Service | Generated `db_password` and `session_key`. Changing the vault field alone cannot rotate an existing PostgreSQL password. |
-   | Arcturus Trader Paper Providers | Replace `UNSET` with the Massive API key in `massive_key` and the exact paper account ID in `ibkr_account`. Either field may stay unset to test the other workflow. |
+   | IBKR | Set `ibkr_account` to the exact paper account ID, including the DU prefix. |
+   | Massive | Set `massive_key` to the API key for historical stock bars. |
+
+   Provisioning preserves existing items. Bootstrap reads `IBKR/ibkr_account` and `Massive/massive_key` directly from the selected vault. If you used the earlier combined Paper Providers item, move its values into those two fields before upgrading. A new installation can leave either field set to `UNSET` to disable that integration. A missing item or unreadable field stops bootstrap.
+
+   Check access before starting the stack. This read-only command reports whether the fields are populated and checks the paper ID format. It never displays values or contacts either provider.
+
+   ```sh
+   docker compose run --rm --no-deps bootstrap check-providers
+   ```
 
 3. Use a dedicated read-only vault token for ordinary starts. Follow the [IBKR gateway guide](docs/ibkr.md) to sign in on the host and pin its certificate. Follow the [Massive storage guide](docs/history.md) to verify the external volume and generate a store UUID. Merge both sets of settings into one local `compose.override.yaml`. A missing bind source prevents Compose startup. To inspect the empty console first, omit the override.
 
