@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -27,18 +28,60 @@ def op(*args, template=None):
     return json.loads(result.stdout)
 
 
+def provider_items(prefix, live):
+    if live:
+        return {"ibkr_account": f"{prefix} Providers", "massive_key": f"{prefix} Providers"}
+    return {"ibkr_account": "IBKR", "massive_key": "Massive"}
+
+
+def read_field(title, field):
+    path = f"{title}/{field}"
+    try:
+        result = subprocess.run(
+            ["op", "read", f"op://{os.environ['OP_VAULT']}/{path}"],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"1Password timed out reading {path}.") from None
+    if result.returncode:
+        raise SystemExit(f"Cannot read {path}. Check connectivity, item label and vault access.")
+    value = result.stdout.strip()
+    return "" if value == "UNSET" else value
+
+
+def read_providers(prefix, live):
+    fields = {key: read_field(title, key) for key, title in provider_items(prefix, live).items()}
+    account = fields["ibkr_account"]
+    expected = "U" if live else "DU"
+    if account and not re.fullmatch(expected + r"[0-9]{5,12}", account):
+        raise SystemExit(f"ibkr_account must be a standard {expected} account for this profile.")
+    return fields
+
+
+def check_providers(prefix, live):
+    fields = read_providers(prefix, live)
+    for key, title in provider_items(prefix, live).items():
+        print(f"{title}/{key}:", "configured" if fields[key] else "unset")
+
+
 def provision(prefix, live):
     existing = {item["title"] for item in op("list")}
     password = secrets.token_urlsafe(24)
     items = {
-        "Owner": {"password": password, "owner_hash": PasswordHasher().hash(password)},
-        "Service": {"db_password": secrets.token_urlsafe(32), "session_key": secrets.token_hex(32)},
-        "Providers": {"massive_key": "UNSET", "ibkr_account": "UNSET"},
+        f"{prefix} Owner": {"password": password, "owner_hash": PasswordHasher().hash(password)},
+        f"{prefix} Service": {
+            "db_password": secrets.token_urlsafe(32),
+            "session_key": secrets.token_hex(32),
+        },
     }
     if live:
-        items["Owner"]["totp_secret"] = pyotp.random_base32()
-    for name, values in items.items():
-        title = f"{prefix} {name}"
+        items[f"{prefix} Owner"]["totp_secret"] = pyotp.random_base32()
+    for key, title in provider_items(prefix, live).items():
+        items.setdefault(title, {})[key] = "UNSET"
+    for title, values in items.items():
         if title in existing:
             print("Kept", title)
             continue
@@ -58,23 +101,16 @@ def provision(prefix, live):
 
 
 def bootstrap(prefix, live):
-    values = {}
+    values = read_providers(prefix, live)
     for name, allowed in {
         "Service": ["db_password", "session_key"],
         "Owner": ["owner_hash"] + (["totp_secret"] if live else []),
-        "Providers": ["ibkr_account", "massive_key"],
     }.items():
         title = f"{prefix} {name}"
-        item = op("get", title, "--reveal")
-        fields = {f["label"]: f.get("value", "") for f in item["fields"] if f.get("label")}
         for key in allowed:
-            value = fields.get(key, "").strip()
-            if not value or value == "UNSET":
-                if name != "Providers":
-                    raise SystemExit(f"Missing {title}/{key}")
-                value = ""
-            values[key] = value
-
+            values[key] = read_field(title, key)
+            if not values[key]:
+                raise SystemExit(f"Missing {title}/{key}")
     distribute(values)
 
 
@@ -99,5 +135,5 @@ if __name__ == "__main__":
     profile = os.environ["PROFILE"]
     if profile not in ("paper", "live"):
         raise SystemExit("Invalid profile")
-    commands = {"provision": provision, "bootstrap": bootstrap}
+    commands = {"provision": provision, "bootstrap": bootstrap, "check-providers": check_providers}
     commands[sys.argv[1]](f"Arcturus Trader {profile.title()}", profile == "live")

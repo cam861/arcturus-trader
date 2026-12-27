@@ -214,7 +214,7 @@ def enqueue(conn, current, key, body):
     except history.HistoryError as exc:
         raise HTTPException(422, str(exc)) from None
     if not current["massive_configured"]:
-        raise HTTPException(409, "Set massive_key in the Providers item and restart.")
+        raise HTTPException(409, "Set massive_key in 1Password and restart.")
     if not (current["store"] or {}).get("ready"):
         raise HTTPException(409, "Verify the shared data store and capacity.")
     for field in ("start", "end"):
@@ -274,7 +274,7 @@ def command(request, action, body):
         else:
             disconnect = action == "disconnect"
             if not disconnect and not current["account"]:
-                raise HTTPException(409, "Set ibkr_account in the Providers item and restart.")
+                raise HTTPException(409, "Set ibkr_account in 1Password and restart.")
             if action == "reconcile" and current["broker_status"] == "disconnected":
                 raise HTTPException(409, "Connect before reconciling.")
             conn.execute(
