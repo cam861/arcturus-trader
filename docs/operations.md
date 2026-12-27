@@ -12,7 +12,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
    ```
 
 3. Verify each contract and sector, the benchmark and your streaming and retention entitlements. The three included contracts demonstrate a small watchlist. Adjust it before freezing the evaluation. Leave the AI, alert and order switches disabled. For an initial connectivity check, leave the date and volume units unset.
-4. Use all three files together for every paper Compose command. The following shell function keeps the existing local gateway and drive configuration.
+4. Use these three files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add a fourth file for paid reviews. The following shell function keeps the existing local gateway and drive configuration.
 
    ```sh
    arcturus_paper() {
@@ -43,16 +43,27 @@ Each simulator uses the first eligible observed quote after evaluation, buys at 
 
 In **Decisions**, inspect the timeline or graph, evidence dates and digests, risk result, model rationale and any broker events. A virtual result can differ from paper dispatch. **Stop entries** inhibits paper reservations and begins cancellation of identified working strategy buys. It leaves research running, including paid reviews if enabled. To suspend paid calls, disable AI and recreate the stack after resolving any paper exposure.
 
-## Optional OpenAI analyst and alerts
+## GPT-5.4 mini for paper UAT
 
-The OP CLI provisioner creates **Arcturus Trader Paper AI** without replacing existing items. Only the worker receives enabled fields. Never put a key or webhook URL in Compose. No new credentials are needed for mechanical observation.
+The [paper AI overlay](../compose.paper-ai.yaml) selects `gpt-5.4-mini-2026-03-17`. Books C and D share **US$0.25 per UTC day and US$3 per UTC calendar month** in this deployment. The app uses the [standard OpenAI prices](https://developers.openai.com/api/docs/models/gpt-5.4-mini) of US$0.75 per million uncached input tokens, US$0.075 per million cached input tokens and US$4.50 per million output tokens. Check the rate card when pricing changes. These app limits exclude other uses of the OpenAI project.
 
-- For AI, set `openai_key` in that item. Choose a dated OpenAI model revision supporting strict Chat Completions JSON schemas, no tools and a 512-token completion limit. Confirm permission to send derived features to OpenAI. The request contains a random ID, expiry, book, numeric context and public instructions. D also includes rank, count and open risk. It omits account IDs and raw bars.
-- In the local settings set `AI_MODEL`, `AI_RATE_VERSION` and the three positive USD prices per million tokens for input, cached input and output. Set positive `AI_DAILY_USD` and `AI_MONTHLY_USD` caps. Only after approving these terms set `AI_DATA_RIGHTS` to `confirmed` and `AI_ENABLED` to `enabled`. **Paid calls may begin while observing, before Start.**
-- For optional incident delivery put the HTTPS receiver URL in `alert_webhook` and set `ALERTS_ENABLED` to `enabled`. The receiver gets the event ID, profile, action and time. Check delivery under supervision. Failures appear in the journal. Delivery has limited retries and suppression of repeated events.
-- Recreate services with the same three Compose files, reconnect and check **AI usage**. For a controlled vault reload use `arcturus_paper down` then `arcturus_paper up -d`. Never remove the database volume. Change experiment settings between sessions.
+The overlay enables paid inference and records permission to share derived indicators for this paper UAT. **Paid calls can begin during observation, before Start.** The request contains a random ID, expiry, book, numeric context and instructions. D also includes rank, count and open risk. It omits account IDs and raw bars. Each review uses a strict JSON schema, no tools and a 512-token completion limit.
 
-The ledger reserves a conservative request cost under a transaction lock. Caps reset at midnight UTC daily and on the first day of the month. The journal warns when reservations cross 80%. Unknown usage holds its reservation. Compare the usage CSV against provider invoices. Unsettled usage prevents a definitive cost result. There is no silent model fallback or automatic retry of interrupted calls.
+On the paper host, keep the existing gateway, drive and watchlist files from the scanner setup. Confirm `Arcturus Trader Paper AI/openai_key` is populated in 1Password. The bootstrap reads the key with the OP CLI and mounts it only for the worker. Apply the AI file last so it takes precedence over the disabled values in earlier copies of the research template. Change settings between sessions with no unresolved paper exposure.
+
+```sh
+arcturus_paper_ai() {
+  docker compose -f compose.yaml -f compose.override.yaml -f compose.local-research.yaml -f compose.paper-ai.yaml "$@"
+}
+arcturus_paper_ai config -q
+arcturus_paper_ai up -d --build bootstrap worker web
+```
+
+Check **AI usage** for the pinned model, both limits and configured status. Reconnect the paper account after the worker restarts. Use `arcturus_paper_ai` for subsequent commands to keep reviews enabled. To return to observation without paid calls, run `arcturus_paper up -d bootstrap worker web` with the AI switch disabled in the local research file. Keep the journal volume intact.
+
+The ledger reserves a conservative request cost under a transaction lock. The journal warns when reservations cross 80%. Unknown usage holds its reservation. Compare the usage CSV against provider invoices. Unsettled usage prevents a definitive cost result. There is no silent model fallback or automatic retry of interrupted calls.
+
+For optional incident delivery put the HTTPS receiver URL in `Arcturus Trader Paper AI/alert_webhook` and set `ALERTS_ENABLED` to `enabled` in the local research settings. The receiver gets the event ID, profile, action and time. Check delivery under supervision. Failures appear in the journal. Delivery has limited retries and suppression of repeated events.
 
 ## Paper activation and evaluation
 

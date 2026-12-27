@@ -2,7 +2,7 @@
 
 Single-owner console for IBKR Web API observation, Massive history and **supervised paper UAT**. The default deployment observes the configured account and downloads requested history. The optional research configuration adds live scanning, decision review, four independent virtual books and performance reporting.
 
-**Already connected to the paper gateway?** Follow [the scanner and evaluation guide](docs/operations.md) to add a watchlist without replacing your local gateway or storage settings. Complete [feed qualification](docs/feed.md) before considering [paper execution](docs/paper.md). Production supports observation only. Paid inference, alerts and paper orders are disabled by default.
+**Already connected to the paper gateway?** Follow [the scanner and evaluation guide](docs/operations.md) to add a watchlist without replacing your local gateway or storage settings. Complete [feed qualification](docs/feed.md) before considering [paper execution](docs/paper.md). Production supports observation only. Paid inference, alerts and paper orders are disabled by default. The [GPT-5.4 mini paper overlay](docs/operations.md#gpt-54-mini-for-paper-uat) enables paid reviews with shared US$0.25 daily and US$3 monthly limits.
 
 See the [development plan](docs/development-plan.md) and [PRD v0.4](docs/Arcturus-Trader-PRD.md). The operator console uses real observations. No market fixtures are required.
 

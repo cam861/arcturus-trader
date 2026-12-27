@@ -1,5 +1,6 @@
 # Paper only. Copy to compose.local-research.yaml and review docs/operations.md.
 # Keep the current compose.override.yaml with the gateway, pin and data mounts.
+# For approved GPT-5.4 mini reviews, append -f compose.paper-ai.yaml after this file.
 x-switches: &switches
   AI_ENABLED: "disabled"
   ALERTS_ENABLED: "disabled"
