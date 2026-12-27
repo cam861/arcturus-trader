@@ -103,6 +103,9 @@ export function Status({ status }: { status: string }) {
     "filled",
     "active",
     "real-time",
+    "streaming",
+    "reconciled",
+    "settled",
   ].includes(normal)
     ? ([CircleCheck, "text-success"] as const)
     : [
@@ -112,6 +115,7 @@ export function Status({ status }: { status: string }) {
           "rejected",
           "cancelled",
           "fail",
+          "drift",
         ].includes(normal)
       ? ([CircleX, "text-destructive"] as const)
       : [
@@ -122,6 +126,7 @@ export function Status({ status }: { status: string }) {
             "stale",
             "delayed",
             "gap",
+            "unresolved",
           ].includes(normal)
         ? ([CircleAlert, "text-warning"] as const)
         : ["pending", "waiting", "running", "submitted"].includes(normal)

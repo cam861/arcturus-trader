@@ -117,6 +117,13 @@ function Explorer({ id }: { id: string }) {
               </time>
             </div>
             <p className="wrap-anywhere">{data.reason}</p>
+            <p className="text-muted-foreground">
+              Portfolio selections are simulated. Verify paper execution in{" "}
+              <a href="#portfolio" className="text-info hover:underline">
+                Orders &amp; positions
+              </a>
+              .
+            </p>
             <Stats
               values={[
                 ["Portfolio", data.portfolio],

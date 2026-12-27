@@ -162,9 +162,10 @@ export function Run({ state, controls }: Props) {
     !state.worker_online ||
     state.broker_status !== "connected" ||
     !state.account ||
+    controls.disabled ||
     !state.store.ready ||
     !state.broker ||
-    Date.now() - Date.parse(state.broker.synced_at) > 90000 ||
+    Date.now() - Date.parse(state.broker.synced_at) > 35000 ||
     (!run.running && run.intents.length > 0) ||
     feed.qualification.status !== "Pass" ||
     !feed.mapping ||

@@ -298,17 +298,35 @@ function Qualification({ feed }: { feed: Feed }) {
   );
 }
 
-export default function Scanner({ state }: { state: State }) {
+export default function Scanner({
+  state,
+  stale,
+}: {
+  state: State;
+  stale: boolean;
+}) {
   const { feed, scanner } = state;
   const [symbol, setSymbol] = useState("");
-  const current =
-    feed.symbols.find((q) => q.symbol === symbol) ?? feed.symbols[0];
+  const quotes = feed.symbols.map((q) => {
+    const age = q.at ? (Date.now() - Date.parse(q.at)) / 1000 : null;
+    return {
+      ...q,
+      age_seconds: age,
+      fresh: q.fresh && !stale && age != null && age >= 0 && age <= 2,
+    };
+  });
+  const current = quotes.find((q) => q.symbol === symbol) ?? quotes[0];
   return (
     <>
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-2 text-sm">
           <Radio className="size-4" />
-          IBKR <Status status={feed.status} />
+          IBKR{" "}
+          <Status
+            status={
+              stale && feed.status === "streaming" ? "stale" : feed.status
+            }
+          />
         </div>
         <span className="text-sm text-muted-foreground">{feed.message}</span>
       </div>
@@ -322,7 +340,7 @@ export default function Scanner({ state }: { state: State }) {
               </span>
             </div>
             <div className="max-h-60 divide-y overflow-y-auto xl:max-h-[28rem]">
-              {feed.symbols.map((q) => (
+              {quotes.map((q) => (
                 <button
                   key={q.symbol}
                   aria-pressed={q.symbol === current.symbol}
@@ -348,6 +366,7 @@ export default function Scanner({ state }: { state: State }) {
       )}
       <Records
         title="Opening range scanner"
+        identify={(candidate) => candidate.symbol}
         rows={scanner}
         empty="No candidates recorded. Check the feed and opening range coverage."
         fields={[
@@ -357,7 +376,15 @@ export default function Scanner({ state }: { state: State }) {
             label: "Status",
             render: (r) => <Status status={r.status} />,
           },
-          { key: "reason", label: "Reason" },
+          {
+            key: "reason",
+            label: "Reason",
+            render: (r) => (
+              <span className="block min-w-48 whitespace-normal">
+                {r.reason}
+              </span>
+            ),
+          },
           { key: "at", label: "Observed", render: (r) => timestamp(r.at) },
           { key: "score", label: "Score", numeric: true },
           { key: "relative_volume", label: "Rel. volume", numeric: true },

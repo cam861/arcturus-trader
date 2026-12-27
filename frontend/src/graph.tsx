@@ -14,28 +14,37 @@ import type { DecisionStep } from "@/trading";
 import { Status } from "@/shared";
 import { cn } from "@/utils";
 
-type StepNode = Node<{ step: DecisionStep }, "step">;
+type StepNode = Node<
+  { step: DecisionStep; onSelect: (step: DecisionStep) => void },
+  "step"
+>;
 function Step({ data }: NodeProps<StepNode>) {
   const { step } = data;
   return (
-    <div
-      className={cn(
-        "grid h-28 w-60 cursor-pointer gap-1 rounded-lg border bg-card p-3 text-sm shadow-sm hover:border-ring",
-        step.status.toLowerCase() === "skipped" && "opacity-65",
-      )}
-    >
+    <div>
       <Handle position={Position.Left} type="target" />
-      <span className="truncate font-semibold">{step.label}</span>
-      <Status status={step.status} />
-      <span className="line-clamp-2 text-xs text-muted-foreground">
-        {step.reason}
-      </span>
+      <button
+        onClick={() => data.onSelect(step)}
+        className={cn(
+          "grid text-left h-28 w-60 cursor-pointer gap-1 rounded-lg border bg-card p-3 text-sm shadow-sm hover:border-ring",
+          step.status.toLowerCase() === "skipped" && "opacity-65",
+        )}
+      >
+        <span className="truncate font-semibold">{step.label}</span>
+        <Status status={step.status} />
+        <span className="line-clamp-2 text-xs text-muted-foreground">
+          {step.reason}
+        </span>
+      </button>
       <Handle position={Position.Right} type="source" />
     </div>
   );
 }
 const nodeTypes = { step: Step };
-function position(steps: DecisionStep[]) {
+function position(
+  steps: DecisionStep[],
+  onSelect: (step: DecisionStep) => void,
+) {
   const graph = new Graph().setGraph({
     rankdir: "LR",
     nodesep: 28,
@@ -52,7 +61,7 @@ function position(steps: DecisionStep[]) {
     return {
       id: step.id,
       type: "step",
-      data: { step },
+      data: { step, onSelect },
       ariaLabel: step.label + " · " + step.status,
       position: { x: x - 120, y: y - 56 },
     };
@@ -72,7 +81,7 @@ export default function DecisionGraph({
   steps: DecisionStep[];
   onSelect: (step: DecisionStep) => void;
 }) {
-  const graph = useMemo(() => position(steps), [steps]);
+  const graph = useMemo(() => position(steps, onSelect), [steps, onSelect]);
   return (
     <div className="h-96 min-w-0 overflow-hidden rounded-lg border bg-background">
       <ReactFlow
@@ -87,8 +96,7 @@ export default function DecisionGraph({
         nodesDraggable={false}
         edgesFocusable={false}
         deleteKeyCode={null}
-        onNodeClick={(_, node) => onSelect(node.data.step)}
-        onNodeDoubleClick={(_, node) => onSelect(node.data.step)}
+        nodesFocusable={false}
       >
         <Background color="var(--border)" />
         <Controls showInteractive={false} />

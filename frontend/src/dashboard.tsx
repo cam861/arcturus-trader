@@ -1,4 +1,11 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   BookOpen,
   Radar,
@@ -30,12 +37,15 @@ import { Button } from "@/ui/button";
 import { Environment, Message, age, timestamp } from "@/shared";
 import { Journal } from "@/records";
 import { Accounts, Portfolio, Overview } from "@/portfolio";
-import { History } from "@/history";
+
 import type { Controls, State } from "@/api";
 import { cn } from "@/utils";
 
 import { engine } from "@/run";
 import { Decisions } from "@/decisions";
+const History = lazy(() =>
+  import("@/history").then((module) => ({ default: module.History })),
+);
 const Reports = lazy(() => import("@/reports"));
 const Scanner = lazy(() => import("@/scanner"));
 const pages = {
@@ -135,12 +145,15 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
       window.removeEventListener("hashchange", navigate);
     };
   }, []);
+  // The clock keeps advancing even if an HTTP request stalls.
+  const observed = useMemo(() => Date.now(), [state]);
+  const slow = now.getTime() - observed > 5000;
+  const unavailable = offline || slow || !state.worker_online;
   const last = state.broker?.synced_at;
   const stale =
     last &&
-    (now.getTime() - Date.parse(last) > 90000 ||
-      offline ||
-      !state.worker_online ||
+    (now.getTime() - Date.parse(last) > 35000 ||
+      unavailable ||
       state.broker_status !== "connected");
   return (
     <SidebarProvider>
@@ -199,9 +212,16 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               Console offline. Last known values only. Check IBKR directly.
             </Message>
           )}
+          {slow && !offline && (
+            <Message>
+              Updates delayed. Displayed values and controls may be stale. Check
+              IBKR directly.
+            </Message>
+          )}
           {!state.worker_online && (
             <Message>
-              Worker offline. Broker and download updates are unavailable.
+              Worker offline. Broker and scanner data are stale. Check IBKR
+              directly.
             </Message>
           )}
           {state.broker_error && <Message>{state.broker_error}</Message>}
@@ -215,10 +235,18 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
             {(page === "reports" || page === "usage") && (
               <Reports state={state} usage={page === "usage"} />
             )}
-            {page === "scanner" && <Scanner state={state} />}
+            {page === "history" && (
+              <History state={state} controls={controls} />
+            )}
+            {page === "scanner" && (
+              <Scanner state={state} stale={unavailable || !!stale} />
+            )}
           </Suspense>
           {page === "overview" && (
-            <Overview state={state} controls={controls} />
+            <Overview
+              state={state}
+              controls={{ ...controls, disabled: controls.disabled || slow }}
+            />
           )}
           {page === "decisions" && (
             <Decisions rows={state.decisions} id={hash.split("/")[1]} />
@@ -227,7 +255,7 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
             <Accounts state={state} controls={controls} />
           )}
           {page === "portfolio" && <Portfolio state={state} />}
-          {page === "history" && <History state={state} controls={controls} />}
+
           {page === "journal" && <Journal events={state.events} />}
         </div>
       </SidebarInset>
