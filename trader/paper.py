@@ -7,9 +7,11 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal as D
 from uuid import UUID, uuid4
 
+from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
-from . import config, db, risk
+from . import config, db, paper_wire, risk
+from .paper_wire import reference
 from .risk import ALLOCATION, NY, ZERO, Capacity, PaperError, instant, number, require
 
 SCHEMA = """
@@ -106,9 +108,9 @@ def _accounting(conn, current):
     for row in conn.execute(
         """SELECT i.id, r.session_date,
         SUM(f.quantity) FILTER(WHERE f.leg='entry') AS bought,
-        SUM(f.usd+f.commission) FILTER(WHERE f.leg='entry') AS cost,
+        SUM((f.usd+f.commission)*f.fx) FILTER(WHERE f.leg='entry') AS cost,
         COALESCE(SUM(f.quantity) FILTER(WHERE f.leg!='entry'),0) AS sold,
-        COALESCE(SUM(f.usd-f.commission) FILTER(WHERE f.leg!='entry'),0) AS proceeds,
+        COALESCE(SUM((f.usd-f.commission)*f.fx) FILTER(WHERE f.leg!='entry'),0) AS proceeds,
         BOOL_OR(f.commission IS NULL) AS missing, i.held,i.symbol
         FROM paper_fills f JOIN paper_intents i ON i.id=f.intent JOIN paper_runs r ON r.id=i.run_id
         WHERE r.account_digest=%s GROUP BY i.id,r.session_date""",
@@ -119,7 +121,7 @@ def _accounting(conn, current):
             "Incomplete executions or commissions. Reconcile IBKR.",
         )
         avg = row["cost"] / row["bought"]
-        realised = (row["proceeds"] - avg * row["sold"]) * fx
+        realised = row["proceeds"] - avg * row["sold"]
         pnl += realised
         if row["session_date"] >= monday:
             week_loss += max(ZERO, -realised)
@@ -128,7 +130,7 @@ def _accounting(conn, current):
         if row["held"]:
             positions = [p for p in s["positions"] if p["symbol"] == row["symbol"]]
             require(len(positions) == 1, "Missing position mark.")
-            pnl += (number(positions[0]["market_price"]) - avg) * row["held"] * fx
+            pnl += (number(positions[0]["market_price"]) * fx - avg) * row["held"]
     equity = min(ALLOCATION, ALLOCATION + pnl, number(s["net_liquidation"]) * base)
     require(equity > 0, "No available allocation.")
     return equity, day_loss, week_loss, base, fx
@@ -147,11 +149,19 @@ def _openings(conn, current, equity):
     )
 
 
-def _risk_totals(active):
-    return tuple(
-        sum((r["risk_aud"] * r[key] / r["quantity"] for r in active), ZERO)
-        for key in ("pending", "held")
-    )
+def _risk_totals(active, fx=None):
+    pending = opened = ZERO
+    for order in active:
+        original = number(order["candidate"]["fx"])
+        rate = max(original, number(fx)) if fx else original
+        fees = risk.ROUND_TRIP_USD * rate
+        unit = (order["risk_aud"] * rate / original - fees) / order["quantity"]
+        # A partial cancellation never prorates away the one fixed fee allowance.
+        if order["held"]:
+            opened += order["held"] * unit + fees
+        if order["pending"]:
+            pending += order["pending"] * unit + (ZERO if order["held"] else fees)
+    return pending, opened
 
 
 def _confirmation(current, active):
@@ -164,7 +174,7 @@ def _confirmation(current, active):
 def snapshot(conn):
     current = db.control(conn)
     active, run = _active(conn), _run(conn)
-    reserved, opened = _risk_totals(active)
+    reserved, opened = _risk_totals(active, current.get("fx"))
     equity = day = week = None
     if current.get("broker"):
         try:
@@ -218,12 +228,24 @@ def _gate(conn, current, mapping):
     require(not reasons, "; ".join(reasons))
 
 
+def _loss_limits(conn, current):
+    equity, day, week, _, fx = _accounting(conn, current)
+    day_open, week_open = _openings(conn, current, equity)
+    used = sum(_risk_totals(_active(conn), fx))
+    for opening, loss, rate in ((day_open, day, risk.DAY_RATE), (week_open, week, risk.WEEK_RATE)):
+        require(
+            equity > opening * (1 - rate) and loss + used < opening * rate,
+            "Loss allowance exhausted. Entries inhibited.",
+        )
+    return equity
+
+
 def start(conn, current, mapping):
     _gate(conn, current, mapping)
     require(can_disconnect(conn), "Stop and resolve previous paper exposure before starting.")
     left = risk.minutes_to_close(datetime.now(UTC))
     require(left and left > 30, "No remaining paper entry window today.")
-    equity = _accounting(conn, current)[0]
+    equity = _loss_limits(conn, current)
     conn.execute(
         """INSERT INTO paper_opening VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
         (current["account_digest"], _today(), equity),
@@ -316,7 +338,7 @@ def _capacity(conn, current, candidate, exclude=None):
         week_open,
         day,
         week,
-        sum(_risk_totals(active)),
+        sum(_risk_totals(active, fx)),
         gross,
         same_sector,
         len(symbols),
@@ -380,10 +402,6 @@ def _terminal(status):
     return str(status).lower() in ("filled", "cancelled", "apicancelled", "canceled")
 
 
-def reference(intent_id, leg):
-    return "at-" + intent_id.hex + "-" + leg
-
-
 def _whole(value):
     amount = number(value)
     require(amount >= 0 and amount == int(amount), "Ambiguous whole-share quantity.")
@@ -428,6 +446,11 @@ def _find_leg(order, row, ids):
     )
     if row.get("conid"):
         require(str(row["conid"]) == str(order["candidate"]["conid"]), "Broker contract mismatch.")
+    if row.get("client_ref"):
+        require(
+            row["client_ref"] == reference(order["id"], leg),
+            "Broker reference differs from intent.",
+        )
     if ids.get(leg) and row.get("order_id"):
         require(ids[leg] == row["order_id"], "Conflicting broker ID.")
     return leg
@@ -517,6 +540,13 @@ def _review(conn, current, order, synced):
         ids.update(action["ids"])
     s = current["broker"]
     legs = _capture_legs(order, s, ids)
+    # Preserve a positively identified pending parent even if its child or a fill is
+    # absent. Stop can cancel that Buy without guessing ownership of any Sell.
+    if "entry" in legs and not _terminal(legs["entry"]["status"]):
+        conn.execute(
+            """UPDATE paper_intents SET legs=%s, pending=%s, last_sync=%s WHERE id=%s""",
+            (Jsonb(legs), legs["entry"]["remaining"], synced, order["id"]),
+        )
     totals = _capture_fills(conn, order, current, ids)
     require("entry" in legs and "stop" in legs, "Bracket not confirmed. Inspect IBKR immediately.")
     require(
@@ -545,7 +575,16 @@ def _review(conn, current, order, synced):
         and stop_leg["remaining"] == held
     )
     protected = held if valid else 0
-    complete = all(totals.get(k, 0) == leg["filled"] for k, leg in legs.items())
+    complete = set(totals) <= set(legs) and all(
+        totals.get(k, 0) == leg["filled"] for k, leg in legs.items()
+    )
+    fees_pending = conn.execute(
+        """SELECT 1 FROM paper_fills WHERE intent=%s
+            AND commission IS NULL LIMIT 1""",
+        (order["id"],),
+    ).fetchone()
+    if fees_pending:
+        complete = False
     done = all(_terminal(leg["status"]) for leg in legs.values())
     exiting = "exit" in actions or "cancel_stop" in actions
     problem = None
@@ -565,7 +604,7 @@ def _review(conn, current, order, synced):
         if pending and _terminal(stop_leg["status"]):
             problem = "Protective order unavailable. Cancelling entry."
     if not complete:
-        problem = problem or "Fill quantities and execution ledger disagree."
+        problem = problem or "Execution quantities or commissions unresolved."
     if problem:
         stop(conn, problem)
         if problem != order["problem"]:
@@ -636,3 +675,232 @@ def reconcile(conn, current):
             _review(conn, current, order, synced)
         except PaperError as error:
             _incident(conn, order, str(error))
+    run = _run(conn)
+    if run and not run["stopped"]:
+        try:
+            _loss_limits(conn, current)
+        except PaperError as error:
+            stop(conn, str(error))
+
+
+def _plan(order):
+    """Resolve Buys, then active stops, then sell only the confirmed residual quantity."""
+    if order["status"] == "reserved":
+        return "entry"
+    if order["status"] == "dispatching":
+        return None
+    legs = order["legs"]
+    if "entry" not in legs or "exit" in legs:
+        return None
+    if not _terminal(legs["entry"]["status"]):
+        return (
+            "cancel_entry" if order["stopped"] or order["flattening"] or order["problem"] else None
+        )
+    if order["status"] == "unresolved":
+        return None
+    if not order["held"] or order["flattening"] or order["status"] in ("gap", "exiting"):
+        if "stop" not in legs:
+            return None
+        if not _terminal(legs["stop"]["status"]):
+            return "cancel_stop"
+        if order["held"]:
+            return "exit"
+    return None
+
+
+def _fence(conn, current, account):
+    _assert_account(current, account)
+    _fresh(current)
+    # Must use the exact session which acquired the worker's single-writer lock.
+    require(
+        conn.execute("""SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
+        AND locktype='advisory' AND classid=0 AND objid=8101 AND objsubid=1
+        AND mode='ExclusiveLock' AND granted""").fetchone(),
+        "Writer lease lost.",
+    )
+
+
+def _dispatch_check(conn, current, order, kind):
+    from . import engine
+
+    require(order and order["account_digest"] == current["account_digest"], "Paper intent changed.")
+    if kind != "entry":
+        require(
+            _plan(order) == kind and order["last_sync"] == instant(current["broker"]["synced_at"]),
+            "Reconcile before acting on this exposure.",
+        )
+        return
+    candidate = order["candidate"]
+    _entry_gate(conn, current, candidate)
+    require(
+        conn.execute(
+            """SELECT 1 FROM decisions WHERE id=%s AND run_id=%s AND portfolio='C'
+        AND verdict='accepted' AND symbol=%s AND session=%s""",
+            (order["id"], order["run_id"], order["symbol"], _today()),
+        ).fetchone(),
+        "Missing accepted portfolio C decision.",
+    )
+    require(order["status"] in ("reserved", "dispatching"), "Intent already dispatched.")
+    quote = engine.quote(conn, order["symbol"])
+    require(
+        quote and str(quote["conid"]) == str(candidate["conid"]), "Quote or contract unavailable."
+    )
+    risk.check_quote({**candidate, **quote}, datetime.now(UTC))
+    ask, bid = number(quote["ask"]), number(quote["bid"])
+    require(
+        ask <= number(candidate["ask"]) and (ask - bid) * 10000 <= 15 * ask, "Entry price moved."
+    )
+    cap = _capacity(conn, current, candidate, exclude=order["id"])
+    plan = risk.size(
+        cap, number(candidate["ask"]), number(candidate["stop"]), number(candidate["fx"])
+    )
+    require(order["quantity"] <= plan["quantity"], "Reserved quantity exceeds current capacity.")
+    risk.check_quote(candidate, datetime.now(UTC))
+    risk.check_quote({**candidate, **quote}, datetime.now(UTC))
+
+
+def _find_active(conn, identifier):
+    return next((r for r in _active(conn) if r["id"] == identifier), None)
+
+
+def _dispatch(conn, account, identifier, kind):
+    attempted = False
+    try:
+        with paper_wire.prepare(account) as wire:
+            with conn.transaction():
+                current = db.control(conn, lock=True)
+                _fence(conn, current, account)
+                order = _find_active(conn, identifier)
+                _dispatch_check(conn, current, order, kind)
+                inserted = conn.execute(
+                    """INSERT INTO paper_actions(intent,kind)
+                    VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+                    (identifier, kind),
+                ).rowcount
+                if not inserted:
+                    return
+                if kind == "entry":
+                    conn.execute(
+                        "UPDATE paper_intents SET status='dispatching' WHERE id=%s", (identifier,)
+                    )
+                _event(conn, order, "dispatching", action=kind)
+            # A crash after this commit is ambiguous. Never replay the mutation.
+            with conn.transaction():
+                current = db.control(conn, lock=True)
+                _fence(conn, current, account)
+                order = _find_active(conn, identifier)
+                _dispatch_check(conn, current, order, kind)
+                method, path, payload = paper_wire.request(account, order, kind)
+                attempted = True
+                wire.request(
+                    method,
+                    path,
+                    payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Accept": "application/json",
+                        "User-Agent": "ArcturusTrader/0.1.0",
+                    },
+                )
+            ids = paper_wire.acknowledgement(wire, order, kind)
+        with conn.transaction():
+            db.control(conn, lock=True)
+            conn.execute(
+                """UPDATE paper_actions SET outcome='acknowledged',ids=%s
+                WHERE intent=%s AND kind=%s""",
+                (Jsonb(ids), identifier, kind),
+            )
+            _event(conn, order, "acknowledged", action=kind, ids=ids)
+            db.audit(conn, "paper.request", f"{kind} acknowledged. Awaiting IBKR reconciliation.")
+    except Exception as exc:  # noqa: BLE001 - transport errors must leave a durable stop
+        # Avoid logging URLs, broker payloads or account IDs. A send error is not a rejection.
+        with conn.transaction():
+            db.control(conn, lock=True)
+            order = _find_active(conn, identifier)
+            if order is None:
+                return
+            if attempted:
+                _incident(
+                    conn, order, "Unknown paper response. Inspect IBKR and reconcile. No retry."
+                )
+            else:
+                reason = str(exc) if isinstance(exc, PaperError) else "Paper preflight failed."
+                if kind == "entry":
+                    conn.execute(
+                        """UPDATE paper_intents SET status='void',pending=0,problem=%s
+                        WHERE id=%s""",
+                        (reason, identifier),
+                    )
+                    _event(conn, order, "inhibited", reason=reason)
+                    db.audit(conn, "paper.inhibited", reason)
+                    if not isinstance(exc, PaperError):
+                        stop(conn, reason)
+                else:
+                    # No bytes sent. Re-evaluate from the next complete observation.
+                    conn.execute(
+                        "DELETE FROM paper_actions WHERE intent=%s AND kind=%s AND outcome='unknown'",
+                        (identifier, kind),
+                    )
+                    _incident(conn, order, reason)
+
+
+def _manage_clock(conn, run, active):
+    if not active and (not run or run["stopped"]):
+        return
+    left = risk.minutes_to_close(datetime.now(UTC))
+    rollover = any(r["session_date"] != _today() for r in active)
+    if run and (run["session_date"] != _today() or left is None or left <= 30):
+        stop(conn, "Paper entry window closed.")
+    if active and (rollover or left is None or left <= 10):
+        ids = [r["run_id"] for r in active if not r["flattening"]]
+        if ids:
+            conn.execute("UPDATE paper_runs SET flattening=true WHERE id=ANY(%s)", (ids,))
+            db.audit(conn, "paper.flatten", "Session ending. Requesting paper exits.")
+        if rollover or left is None or left <= 5:
+            conn.execute("""INSERT INTO events(action,detail)
+                 SELECT 'paper.overdue','Exposure unresolved near close. Inspect IBKR immediately.'
+                 WHERE NOT EXISTS (SELECT 1 FROM events WHERE action='paper.overdue'
+                     AND at>now()-interval '5 minutes')""")
+
+
+def tick(guard, account):
+    """On the elected worker connection, dispatch at most one command per tick."""
+    require(
+        guard.info.transaction_status == TransactionStatus.IDLE,
+        "Dispatch requires an independent worker transaction.",
+    )
+    with guard.transaction():
+        current = db.control(guard, lock=True)
+        run = _run(guard)
+        active = _active(guard)
+        if not active and (not run or run["stopped"]):
+            return
+        _manage_clock(guard, run, active)
+        try:
+            _fence(guard, current, account)
+        except PaperError as exc:
+            stop(guard, str(exc))
+            return
+        if (
+            run
+            and not run["stopped"]
+            and (current["epoch"] != run["epoch"] or not (current["store"] or {}).get("ready"))
+        ):
+            stop(guard, "Worker epoch or storage changed.")
+        for order in sorted(_active(guard), key=lambda r: r["status"] == "reserved"):
+            kind = _plan(order)
+            if (
+                kind
+                and kind != "entry"
+                and order["last_sync"] != instant(current["broker"]["synced_at"])
+            ):
+                continue
+            if kind and kind not in _actions(guard, order):
+                if order["account_digest"] != current["account_digest"]:
+                    _incident(guard, order, "Paper account mismatch. Inspect the original account.")
+                    continue
+                identifier = order["id"]
+                break
+        else:
+            return
+    _dispatch(guard, account, identifier, kind)
