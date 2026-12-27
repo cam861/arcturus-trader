@@ -147,8 +147,8 @@ function App() {
           )}
           <p className="flex items-start gap-2.5 border-t pt-5 text-[13px] leading-5 text-muted-foreground">
             <ShieldCheck aria-hidden className="mt-0.5 size-4 shrink-0" />
-            Read-only access. Sign in to Interactive Brokers separately through
-            Client Portal Gateway.
+            Sign in to Interactive Brokers separately through Client Portal
+            Gateway.
           </p>
         </div>
       </div>

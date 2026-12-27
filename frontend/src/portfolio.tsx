@@ -1,3 +1,4 @@
+import { engine, Run, Exposure } from "@/run";
 import { ArrowRight, Cable, RefreshCw, Unplug } from "lucide-react";
 import type { Broker, Controls, State } from "@/api";
 import { Button } from "@/ui/button";
@@ -112,7 +113,12 @@ function BrokerPanel({ state, controls }: Props) {
         {state.broker_status !== "disconnected" && (
           <Button
             variant="outline"
-            disabled={controls.disabled}
+            disabled={
+              controls.disabled ||
+              state.run.running ||
+              state.run.flattening ||
+              state.run.intents.length > 0
+            }
             onClick={() => void controls.run("disconnect")}
           >
             <Unplug />
@@ -181,6 +187,7 @@ export function Portfolio({ state }: { state: State }) {
     );
   return (
     <>
+      <Exposure state={state} />
       <Positions broker={broker} />
       <Orders broker={broker} />
       <Records
@@ -211,7 +218,9 @@ export function Accounts({ state, controls }: Props) {
             {profile === state.profile ? (
               <>
                 <span className="font-mono">{state.account ?? "Unlinked"}</span>
-                <span className="ml-auto text-muted-foreground">Read only</span>
+                <span className="ml-auto text-muted-foreground">
+                  {engine(state)}
+                </span>
               </>
             ) : (
               <span className="text-muted-foreground">
@@ -243,6 +252,7 @@ export function Accounts({ state, controls }: Props) {
 export function Overview({ state, controls }: Props) {
   return (
     <>
+      <Run state={state} controls={controls} />
       <div className="grid gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)]">
         <BrokerPanel state={state} controls={controls} />
         <Card className="gap-3 p-5 shadow-none sm:p-6">

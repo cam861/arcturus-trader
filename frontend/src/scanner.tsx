@@ -1,0 +1,377 @@
+import { useState } from "react";
+import { Radio } from "lucide-react";
+import {
+  Bar,
+  CartesianGrid,
+  ComposedChart,
+  Line,
+  XAxis,
+  YAxis,
+} from "recharts";
+import type { State } from "@/api";
+import { cn } from "@/utils";
+import { ChartContainer, ChartTooltip } from "@/ui/chart";
+import { Card } from "@/ui/card";
+import { Progress } from "@/ui/progress";
+import { Button } from "@/ui/button";
+import { Loading, Stats, Status, timestamp } from "@/shared";
+import { Records } from "@/records";
+import {
+  type Feed,
+  type Intraday,
+  formatted,
+  number,
+  nyTime,
+  useRead,
+} from "@/trading";
+
+type Quote = Feed["symbols"][number];
+function QuoteStatus({ quote }: { quote: Quote }) {
+  if (!quote.at) return <Status status="Waiting" />;
+  if (!quote.realtime) return <Status status="Unqualified" />;
+  return <Status status={quote.fresh ? "Real-time" : "Stale"} />;
+}
+
+function PriceChart({ quote }: { quote: Quote }) {
+  const [range, setRange] = useState(0);
+  const resource = useRead<Intraday>(
+    "/api/chart/" + encodeURIComponent(quote.symbol),
+    5000,
+  );
+  const { data } = resource;
+  const bars = data?.bars.slice(-range) ?? [];
+  const points = bars.map((b) => ({
+    ...b,
+    time: nyTime(b.at),
+    volume: number(b.volume),
+    close: number(b.close),
+    vwap: number(b.vwap),
+  }));
+  return (
+    <Card className="min-w-0 gap-5 p-5 shadow-none">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <h2 className="font-mono text-xl">{quote.symbol}</h2>
+          <QuoteStatus quote={quote} />
+        </div>
+        <div className="flex gap-1" role="group" aria-label="Displayed bars">
+          {[30, 60, 0].map((n) => (
+            <Button
+              size="sm"
+              variant={n === range ? "secondary" : "ghost"}
+              aria-pressed={n === range}
+              key={n}
+              onClick={() => setRange(n)}
+            >
+              {n ? n + " bars" : "Session"}
+            </Button>
+          ))}
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-4 text-xs sm:grid-cols-4">
+        {(
+          [
+            ["Bid", quote.bid],
+            ["Ask", quote.ask],
+            ["VWAP", quote.vwap],
+            ["Age (s)", quote.age_seconds],
+          ] as const
+        ).map(([label, value]) => (
+          <div className="grid gap-1" key={label}>
+            <span className="text-muted-foreground">{label}</span>
+            <span className="font-mono text-sm">{formatted(value)}</span>
+          </div>
+        ))}
+      </div>
+      {!data ? (
+        <Loading {...resource} />
+      ) : !bars.length ? (
+        <p className="border-t pt-4 text-muted-foreground">
+          No IBKR bars recorded for {quote.symbol} in this session.
+        </p>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs font-medium">
+            <span className="text-info">Close</span>
+            <span className="text-warning">VWAP</span>
+            <span className="text-muted-foreground">Volume</span>
+            <span className="ml-auto text-muted-foreground">
+              {data.session} · New York
+            </span>
+          </div>
+          <ChartContainer
+            className="aspect-auto h-64 w-full"
+            config={{
+              close: { label: "Close", color: "var(--info)" },
+              vwap: { label: "VWAP", color: "var(--warning)" },
+              volume: { label: "Volume", color: "var(--subtle)" },
+            }}
+          >
+            <ComposedChart
+              data={points}
+              accessibilityLayer
+              margin={{ left: 4, right: 4, top: 5, bottom: 0 }}
+            >
+              <CartesianGrid vertical={false} stroke="var(--border)" />
+              <XAxis
+                dataKey="time"
+                tickLine={false}
+                axisLine={false}
+                tickMargin={9}
+                minTickGap={30}
+              />
+              <YAxis
+                yAxisId="price"
+                orientation="right"
+                tickLine={false}
+                axisLine={false}
+                width={66}
+                tickFormatter={(v) => formatted(v)}
+                domain={["auto", "auto"]}
+              />
+              <YAxis
+                yAxisId="volume"
+                domain={[0, (max: number) => max * 5]}
+                hide
+              />
+              <ChartTooltip
+                content={({ active, payload }) => {
+                  const point = payload?.[0]?.payload as
+                    (typeof points)[number] | undefined;
+                  return active && point ? (
+                    <div className="grid gap-1 rounded-md border bg-popover p-3 font-mono text-xs shadow-lg">
+                      <strong>
+                        {point.time} ET ·{" "}
+                        {point.complete ? "Complete" : "Partial"}
+                      </strong>
+                      <span>
+                        O {point.open ?? "—"} · H {point.high ?? "—"}
+                      </span>
+                      <span>
+                        L {point.low ?? "—"} · C {point.close ?? "—"}
+                      </span>
+                      <span>
+                        VWAP {formatted(point.vwap)} · Vol{" "}
+                        {formatted(point.volume, 0)}
+                      </span>
+                    </div>
+                  ) : null;
+                }}
+              />
+              <Bar
+                yAxisId="volume"
+                dataKey="volume"
+                fill="var(--color-volume)"
+                opacity={0.45}
+                isAnimationActive={false}
+              />
+              <Line
+                yAxisId="price"
+                dataKey="close"
+                stroke="var(--color-close)"
+                strokeWidth={2}
+                dot={bars.length < 3}
+                isAnimationActive={false}
+              />
+              <Line
+                yAxisId="price"
+                dataKey="vwap"
+                stroke="var(--color-vwap)"
+                strokeDasharray="4 4"
+                dot={false}
+                isAnimationActive={false}
+              />
+            </ComposedChart>
+          </ChartContainer>
+          <details>
+            <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
+              View underlying OHLCV bars
+            </summary>
+            <Records
+              title="Displayed bars"
+              rows={bars.slice().reverse()}
+              fields={[
+                { key: "at", label: "New York", render: (r) => nyTime(r.at) },
+                { key: "open", label: "Open", numeric: true },
+                { key: "high", label: "High", numeric: true },
+                { key: "low", label: "Low", numeric: true },
+                { key: "close", label: "Close", numeric: true },
+                { key: "volume", label: "Volume", numeric: true },
+                { key: "vwap", label: "VWAP", numeric: true },
+                { key: "complete", label: "Complete" },
+              ]}
+              empty="No bars available."
+            />
+          </details>
+        </>
+      )}
+      <p className="text-xs text-muted-foreground">
+        IBKR · Contract {quote.conid} · Last quote {timestamp(quote.at)}
+      </p>
+    </Card>
+  );
+}
+
+function Qualification({ feed }: { feed: Feed }) {
+  const q = feed.qualification;
+  return (
+    <>
+      <Card className="gap-4 p-5 shadow-none">
+        <div className="flex flex-wrap justify-between gap-3">
+          <h2>IBKR and Massive feed qualification</h2>
+          <span
+            className={cn(
+              "text-sm font-semibold",
+              q.status === "Pass"
+                ? "text-success"
+                : q.status === "Fail"
+                  ? "text-destructive"
+                  : "text-warning",
+            )}
+          >
+            {q.status}
+          </span>
+        </div>
+        <p className="text-muted-foreground">{q.reason}</p>
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-sm font-medium">
+            {q.sessions} / {q.required} sessions
+          </span>
+          <Progress
+            className="h-1.5 min-w-24 flex-1"
+            value={Math.min(100, (100 * q.sessions) / q.required)}
+            aria-label="Qualification sessions"
+          />
+        </div>
+        <Stats
+          values={[
+            ["Close p95 (bps)", formatted(q.close_bps)],
+            ["VWAP p95 (bps)", formatted(q.vwap_bps)],
+            ["Volume p95 (%)", formatted(q.volume_pct)],
+            ["Signal match (%)", formatted(q.signal_pct)],
+            ["Missing bars (%)", formatted(q.missing_pct, 3)],
+            ["Matched signals", q.matched + " / " + q.signals],
+            ["Observed bars", q.observed + " / " + q.expected],
+          ]}
+        />
+        <div className="space-y-1 border-t pt-3 text-xs text-muted-foreground">
+          <span>Mapping digest</span>
+          <p className="select-all font-mono wrap-anywhere text-foreground">
+            {feed.mapping || "Unavailable"}
+          </p>
+        </div>
+      </Card>
+      {!!q.days.length && (
+        <Records
+          title="Session comparisons"
+          rows={q.days}
+          empty="No comparable sessions."
+          fields={[
+            { key: "date", label: "Session" },
+            { key: "symbol", label: "Ticker" },
+            { key: "expected", label: "Expected bars", numeric: true },
+            { key: "observed", label: "Observed bars", numeric: true },
+            { key: "signals", label: "Signals", numeric: true },
+            { key: "matched", label: "Matched", numeric: true },
+            {
+              key: "close_bps",
+              label: "Close bps",
+              numeric: true,
+              render: (r) => formatted(r.close_bps),
+            },
+            {
+              key: "vwap_bps",
+              label: "VWAP bps",
+              numeric: true,
+              render: (r) => formatted(r.vwap_bps),
+            },
+            {
+              key: "volume_pct",
+              label: "Volume %",
+              numeric: true,
+              render: (r) => formatted(r.volume_pct),
+            },
+          ]}
+        />
+      )}
+    </>
+  );
+}
+
+export default function Scanner({ state }: { state: State }) {
+  const { feed, scanner } = state;
+  const [symbol, setSymbol] = useState("");
+  const current =
+    feed.symbols.find((q) => q.symbol === symbol) ?? feed.symbols[0];
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 text-sm">
+          <Radio className="size-4" />
+          IBKR <Status status={feed.status} />
+        </div>
+        <span className="text-sm text-muted-foreground">{feed.message}</span>
+      </div>
+      {current && (
+        <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[19rem_minmax(0,1fr)]">
+          <Card className="gap-0 overflow-hidden py-0 shadow-none">
+            <div className="flex items-center justify-between border-b px-4 py-3">
+              <h2>Watchlist</h2>
+              <span className="text-xs text-muted-foreground">
+                {feed.symbols.length} symbols
+              </span>
+            </div>
+            <div className="max-h-60 divide-y overflow-y-auto xl:max-h-[28rem]">
+              {feed.symbols.map((q) => (
+                <button
+                  key={q.symbol}
+                  aria-pressed={q.symbol === current.symbol}
+                  onClick={() => setSymbol(q.symbol)}
+                  className="grid w-full grid-cols-2 gap-y-1 px-4 py-3 text-left hover:bg-muted focus-visible:-outline-offset-2 aria-pressed:bg-info/10"
+                >
+                  <span className="font-mono font-semibold">{q.symbol}</span>
+                  <span className="text-right font-mono">
+                    {formatted(q.last)}
+                  </span>
+                  <QuoteStatus quote={q} />
+                  <span className="text-right text-xs text-muted-foreground">
+                    {q.coverage == null
+                      ? "—"
+                      : formatted(q.coverage * 100, 1) + "% coverage"}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </Card>
+          <PriceChart key={current.symbol} quote={current} />
+        </div>
+      )}
+      <Records
+        title="Opening range scanner"
+        rows={scanner}
+        empty="No candidates recorded. Check the feed and opening range coverage."
+        fields={[
+          { key: "symbol", label: "Ticker" },
+          {
+            key: "status",
+            label: "Status",
+            render: (r) => <Status status={r.status} />,
+          },
+          { key: "reason", label: "Reason" },
+          { key: "at", label: "Observed", render: (r) => timestamp(r.at) },
+          { key: "score", label: "Score", numeric: true },
+          { key: "relative_volume", label: "Rel. volume", numeric: true },
+          { key: "spread_bps", label: "Spread bps", numeric: true },
+          { key: "vwap", label: "VWAP", numeric: true },
+          { key: "entry", label: "Entry", numeric: true },
+          { key: "stop", label: "Stop", numeric: true },
+          { key: "target", label: "Target", numeric: true },
+          { key: "quantity", label: "Shares", numeric: true },
+          { key: "sector", label: "Sector" },
+          { key: "samples", label: "Samples", numeric: true },
+        ]}
+      />
+      <Qualification feed={feed} />
+    </>
+  );
+}

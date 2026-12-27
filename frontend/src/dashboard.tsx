@@ -1,6 +1,7 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   BookOpen,
+  Radar,
   ChartNoAxesCombined,
   Database,
   LayoutDashboard,
@@ -30,8 +31,11 @@ import { History } from "@/history";
 import type { Controls, State } from "@/api";
 import { cn } from "@/utils";
 
+import { engine } from "@/run";
+const Scanner = lazy(() => import("@/scanner"));
 const pages = {
   overview: { title: "Overview", icon: LayoutDashboard },
+  scanner: { title: "Scanner", icon: Radar },
   accounts: { title: "Accounts", icon: WalletCards },
   portfolio: { title: "Orders & positions", icon: ChartNoAxesCombined },
   history: { title: "Market data", icon: Database },
@@ -141,7 +145,7 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               {state.account ?? "Unlinked"}
             </span>
             <span className="hidden border-l pl-3 text-muted-foreground lg:block">
-              Read only · Engine off
+              {engine(state)}
             </span>
             <div className="ml-auto flex items-center gap-0.5 lg:gap-3">
               {theme}
@@ -156,9 +160,19 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
             </div>
           </div>
           <div className="flex flex-wrap gap-x-4 gap-y-1 border-t bg-card px-4 py-2 font-mono text-[11px] text-muted-foreground sm:px-6 sm:text-xs">
+            <span
+              className={cn(
+                "capitalize",
+                state.broker_status === "connected" && !stale
+                  ? "text-success"
+                  : "text-warning",
+              )}
+            >
+              IBKR {state.broker_status}
+            </span>
             <span>NY {clock("America/New_York", now)}</span>
             <span>Brisbane {clock("Australia/Brisbane", now)}</span>
-            <span className="lg:hidden">Read only · Engine off</span>
+            <span className="lg:hidden">{engine(state)}</span>
             <span
               className={cn("sm:ml-auto", stale && "text-warning")}
               title={timestamp(last)}
@@ -188,6 +202,9 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               these values.
             </Message>
           )}
+          <Suspense fallback={<p role="status">Loading…</p>}>
+            {page === "scanner" && <Scanner state={state} />}
+          </Suspense>
           {page === "overview" && (
             <Overview state={state} controls={controls} />
           )}
