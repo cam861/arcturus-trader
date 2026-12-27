@@ -1,5 +1,6 @@
 """Opening range rules shared by feed qualification and live evaluation."""
 
+import itertools
 import os
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
@@ -69,7 +70,12 @@ def valid_quote(row, now=None):
     at = datetime.fromisoformat(str(row["at"]))
     if not (0 <= (now - at).total_seconds() <= 2 and 0 < bid <= ask):
         return None
-    return dict(ask=str(ask), bid=str(bid), quoted_at=at.isoformat(), conid=str(row["conid"]))
+    return {
+        "ask": str(ask),
+        "bid": str(bid),
+        "quoted_at": at.isoformat(),
+        "conid": str(row["conid"]),
+    }
 
 
 def change(rows):
@@ -95,7 +101,7 @@ def features(symbol, rows, quote, prior, market, sector):
     distance = (last / vwap - 1) * BPS if vwap else None
     prices = [D(r["close"]) for r in rows]
     volatility = (
-        pstdev([(b / a - 1) * BPS for a, b in zip(prices, prices[1:]) if a])
+        pstdev([(b / a - 1) * BPS for a, b in itertools.pairwise(prices) if a])
         if len(prices) > 1
         else None
     )
@@ -106,25 +112,25 @@ def features(symbol, rows, quote, prior, market, sector):
     def metric(x):
         return str(x.quantize(D("0.0001"))) if x is not None else None
 
-    return dict(
-        symbol=symbol,
-        sector=classify(symbol),
-        samples=prior.get("samples", 0),
-        dates=[str(d) for d in prior.get("dates", [])],
-        relative_volume=metric(rv),
-        vwap=metric(vwap),
-        vwap_distance_bps=metric(distance),
-        volatility_bps=metric(volatility),
-        spread_bps=metric(spread),
-        market_bps=metric(market),
-        sector_bps=metric(sector),
-        high=str(max(D(r["high"]) for r in rows[:15])),
-        close=str(last),
-        entry=str(entry) if entry else None,
-        stop=str(stop) if stop else None,
-        target=str(target) if target else None,
-        score=metric(score),
-    )
+    return {
+        "symbol": symbol,
+        "sector": classify(symbol),
+        "samples": prior.get("samples", 0),
+        "dates": [str(d) for d in prior.get("dates", [])],
+        "relative_volume": metric(rv),
+        "vwap": metric(vwap),
+        "vwap_distance_bps": metric(distance),
+        "volatility_bps": metric(volatility),
+        "spread_bps": metric(spread),
+        "market_bps": metric(market),
+        "sector_bps": metric(sector),
+        "high": str(max(D(r["high"]) for r in rows[:15])),
+        "close": str(last),
+        "entry": str(entry) if entry else None,
+        "stop": str(stop) if stop else None,
+        "target": str(target) if target else None,
+        "score": metric(score),
+    }
 
 
 def filters(evidence):
