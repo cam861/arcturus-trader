@@ -1,0 +1,23 @@
+# Opt-in paper UAT only. Apply last, after the local research settings.
+# This authorizes paid C and D reviews during observation, before Start.
+x-analyst: &analyst
+  AI_ENABLED: "enabled"
+  AI_DATA_RIGHTS: "confirmed"
+  AI_MODEL: "gpt-5.4-mini-2026-03-17"
+  AI_RATE_VERSION: "gpt-5.4-mini-v1"
+  # USD per million tokens, standard processing.
+  AI_INPUT_PER_M: "0.75"
+  AI_CACHED_PER_M: "0.075"
+  AI_OUTPUT_PER_M: "4.50"
+  # Shared across both books. Resets follow UTC.
+  AI_DAILY_USD: "0.25"
+  AI_MONTHLY_USD: "3.00"
+
+services:
+  bootstrap:
+    environment:
+      AI_ENABLED: "enabled"
+  web:
+    environment: *analyst
+  worker:
+    environment: *analyst

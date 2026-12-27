@@ -1,0 +1,37 @@
+# Paper gateway for Docker Desktop. ops/setup_ibkr.py fills in local values.
+services:
+  worker:
+    environment:
+      GATEWAY: https://host.docker.internal:5001/v1/api
+      GATEWAY_CERT_SHA256: "${IBKR_PIN}"
+
+  ibkr:
+    image: eclipse-temurin:11-jre
+    user: "${IBKR_UID}:${IBKR_GID}"
+    working_dir: /gateway
+    environment:
+      JAVA_TOOL_OPTIONS: "-Dvertx.cacheDirBase=/tmp"
+    command: ["bin/run.sh", "root/conf.local.yaml"]
+    ports: ["127.0.0.1:5001:5001"]
+    networks: [ibkr]
+    volumes:
+      - type: bind
+        source: ./clientportal.gw
+        target: /gateway
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /gateway/logs:uid=${IBKR_UID},gid=${IBKR_GID},mode=0700,size=32m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+networks:
+  ibkr:
+    ipam:
+      config:
+        - subnet: 172.23.0.0/28
+          gateway: 172.23.0.1
