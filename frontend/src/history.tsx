@@ -150,6 +150,21 @@ function Requests({ jobs }: { jobs: Job[] }) {
                     Missing dates · {job.result.missing.join(", ")}
                   </Message>
                 )}
+                {job.timespan === "minute" && !job.adjusted && (
+                  <>
+                    <a
+                      className="text-info underline underline-offset-4"
+                      href={`/api/history/${job.id}/replay.csv`}
+                      download
+                    >
+                      Opening range replay CSV
+                    </a>
+                    <p className="text-muted-foreground">
+                      Compares historical signals with recorded decisions. No
+                      quotes, fills or trading results.
+                    </p>
+                  </>
+                )}
                 <p>Manifest</p>
                 <code className="text-xs">{job.result.manifest}</code>
               </>

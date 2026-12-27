@@ -365,6 +365,10 @@ def _csv_lines(tables: list[pa.Table]) -> Iterator[str]:
 
 
 def export_csv(root: Path, store_id: str, manifest: str) -> Iterator[str]:
+    return _csv_lines(verified_tables(root, store_id, manifest)[1])
+
+
+def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, list[pa.Table]]:
     """Verify every referenced partition before sending the HTTP response."""
     if not DIGEST.fullmatch(manifest):
         raise HistoryError("Invalid manifest ID.")
@@ -378,7 +382,7 @@ def export_csv(root: Path, store_id: str, manifest: str) -> Iterator[str]:
         if dataset["schema"] != SCHEMA or not 1 <= len(pinned["parts"]) <= 366:
             raise HistoryError("Unsupported dataset revision.")
         tables = [_load(store, dataset, part) for part in pinned["parts"]]
-        return _csv_lines(tables)
+        return pinned, tables
     except HistoryError:
         raise
     except (

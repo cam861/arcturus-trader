@@ -19,7 +19,15 @@ def send(method, path, **kwargs):
 
 
 def test_protected_routes_reject_missing_session_before_dispatch():
-    for path in ["/api/state", f"/api/history/{uuid4()}/export"]:
+    for path in [
+        "/api/state",
+        "/api/feed/report",
+        "/api/reports",
+        "/api/reports/trades.csv",
+        f"/api/decisions/{uuid4()}",
+        f"/api/history/{uuid4()}/export",
+        f"/api/history/{uuid4()}/replay.csv",
+    ]:
         response = send("GET", path)
         assert response.status_code == 401
         assert response.headers["Cache-Control"] == "no-store"

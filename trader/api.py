@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import config, db, engine, feed, history, paper, reports, strategy
+from . import config, db, engine, feed, history, paper, replay, reports, strategy
 from .telemetry import operation
 
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -447,6 +447,36 @@ def export(request: Request, job_id: UUID):
         lines,
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="massive-{job_id}.csv"'},
+    )
+
+
+@app.get("/api/history/{job_id}/replay.csv")
+def replay_history(request: Request, job_id: UUID):
+    with db.connect() as conn:
+        authorize(conn, request)
+        row = conn.execute(
+            "SELECT result FROM jobs WHERE id=%s AND status='completed'", (job_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Completed acquisition not found.")
+        job = row["result"]
+        recorded = {
+            r["session"]: r
+            for r in conn.execute(
+                """SELECT session,evidence->>'bar_end' AS bar_end, verdict FROM decisions
+               WHERE session BETWEEN %s AND %s AND strategy=%s AND portfolio='A' AND symbol=%s""",
+                (job["start"], job["end"], strategy.VERSION, job["symbol"]),
+            )
+        }
+    try:
+        with operation("history.replay"):
+            data = replay.coverage(config.ROOT, config.STORE_ID, job, recorded)
+    except history.HistoryError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return Response(
+        data,
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="opening-range-{job_id}.csv"'},
     )
 
 
