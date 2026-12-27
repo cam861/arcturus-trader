@@ -302,6 +302,8 @@ def scan(conn, market, current, day, window):
     now = datetime.now(UTC)
     synchronized = {}
     run = paper.snapshot(conn)
+    discretion = conn.execute("""SELECT count(*) AS positions, coalesce(sum(risk_aud),0) AS risk
+        FROM virtual_trades WHERE portfolio='D' AND status='open' AND NOT hypothetical""").fetchone()
     for ticker in market["symbols"]:
         symbol = ticker["symbol"]
         data = rows[symbol]
@@ -344,8 +346,8 @@ def scan(conn, market, current, day, window):
         )
         evidence.update(
             bar_end=end.isoformat(),
-            positions=len(run["intents"]),
-            open_risk_aud=run["open_risk_aud"],
+            positions=discretion["positions"],
+            open_risk_aud=str(discretion["risk"]),
             revisions=prior.get("revisions", []),
         )
         reason = None
@@ -438,10 +440,9 @@ def run():
         pending = []
         with db.connect() as conn:
             # Never retry an interrupted model call or resurrect its paper approval.
-            for (
-                r
-            ) in conn.execute("""SELECT signal FROM opportunities o LEFT JOIN decisions d USING(id)
-                WHERE d.id IS NULL""").fetchall():
+            unfinished = conn.execute("""SELECT signal FROM opportunities o LEFT JOIN decisions d USING(id)
+                WHERE d.id IS NULL""").fetchall()
+            for r in unfinished:
                 pending.append(
                     pool.submit(
                         evaluate, {**r["signal"], "blocked": "Worker restarted before decision"}
@@ -518,4 +519,6 @@ def simulate():
             if current["broker_status"] != "connected":
                 continue
             quotes = {r["symbol"]: strategy.valid_quote(r) for r in feed.snapshot(conn)["symbols"]}
-            books.step(conn, quotes, D(current["fx"]) if current["fx"] else None, day, window[1])
+            synced = datetime.fromisoformat(current["broker"]["synced_at"])
+            fx = current["fx"] if 0 <= (datetime.now(UTC) - synced).total_seconds() <= 35 else None
+            books.step(conn, quotes, D(fx) if fx else None, day, window[1])

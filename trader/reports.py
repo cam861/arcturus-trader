@@ -2,14 +2,16 @@
 
 import csv
 import io
+import json
 import random
 from collections import defaultdict
 from datetime import UTC, datetime
 from decimal import Decimal as D
+from hashlib import sha256
 from statistics import mean
 
 from . import config, db, strategy
-from .risk import ALLOCATION
+from .risk import ALLOCATION, ROUND_TRIP_USD
 
 VERSION = "evaluation-1"
 KINDS = {
@@ -38,7 +40,14 @@ def interval(paired):
     return samples[24], samples[974]
 
 
+def cohort(day):
+    settings = [day[k] for k in ("mapping", "strategy", "model", "settings")]
+    return sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+
+
 def compare(daily, high, low):
+    if len({row.get("cohort") for row in daily}) > 1:
+        daily = []
     values = {(row["session"], row["portfolio"]): row["net_aud"] for row in daily}
     paired = []
     for day in sorted({d for d, _ in values}):
@@ -61,10 +70,8 @@ def summary(days, trades, charges, book):
     drawdown = D(0)
     net = []
     usd = aud = turnover = D(0)
-    known = bool(days)
-    homogeneous = (
-        len({(d["mapping"], d["strategy"], d["model"], str(d["settings"])) for d in days}) == 1
-    )
+    homogeneous = len({cohort(d) for d in days}) == 1
+    known = bool(days) and homogeneous
     for d in days:
         day = d["session"]
         positions = trades[(day, book)]
@@ -96,6 +103,11 @@ def summary(days, trades, charges, book):
                 "cost_aud": text(cost) if not pending else None,
                 "mapping": d["mapping"],
                 "strategy": d["strategy"],
+                "cohort": cohort(d),
+                "gross_aud": text(sum(results) + sum(t["fees_aud"] for t in closed))
+                if not unresolved and d["complete"]
+                else None,
+                "trading_net_aud": text(sum(results)) if not unresolved and d["complete"] else None,
             }
         )
     gains = sum(v for v in net if v > 0)
@@ -205,6 +217,9 @@ def build(conn, start, end):
     trades, charges = defaultdict(list), defaultdict(list)
     result["trades"] = []
     for t in entries:
+        t["fees_aud"] = (
+            ROUND_TRIP_USD * (t["exit_fx"] + t["entry_fx"]) / 2 if t["status"] == "closed" else None
+        )
         if not t["hypothetical"]:
             trades[(t["session"], t["portfolio"])].append(t)
         result["outcomes" if t["hypothetical"] else "trades"].append(
@@ -227,9 +242,14 @@ def build(conn, start, end):
     result["executions"] = conn.execute(
         """SELECT f.execution_id,i.symbol,i.run_id,f.intent,f.at,f.leg,
         f.quantity::text,f.usd::text,f.commission::text,f.fx::text,
-        i.candidate->>'ask' AS approved_ask,
+        i.candidate->>'ask' AS approved_ask, d.evidence->>'ask' AS decision_ask,
+        d.evidence->>'spread_bps' AS spread_bps, v.entry::text AS simulated_entry,
+        round(extract(epoch FROM f.at-d.at)*1000) AS delay_ms,
+        CASE WHEN f.leg='entry' THEN (sum(f.quantity) FILTER (WHERE f.leg='entry')
+          OVER (PARTITION BY f.intent)/i.quantity)::text END AS entry_fill_ratio,
         CASE WHEN f.leg='entry' THEN (f.usd/f.quantity - (i.candidate->>'ask')::numeric)::text END AS slippage_usd
         FROM paper_fills f JOIN paper_intents i ON f.intent=i.id JOIN paper_runs r ON i.run_id=r.id
+        JOIN decisions d ON d.id=i.id LEFT JOIN virtual_trades v ON v.decision=i.id
         WHERE r.account_digest=%s AND r.session_date BETWEEN %s AND %s ORDER BY f.at DESC""",
         (current["account_digest"], start, end),
     ).fetchall()

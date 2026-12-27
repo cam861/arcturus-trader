@@ -66,8 +66,14 @@ def capacity(conn, book, sector, day, fx):
         coalesce(sum(net_aud) FILTER (WHERE session<%s),0) AS week_pnl,
         coalesce(-sum(least(net_aud,0)) FILTER (WHERE session=%s),0) AS day_loss,
         coalesce(-sum(least(net_aud,0)) FILTER (WHERE session>=%s),0) AS week_loss
-        FROM virtual_trades WHERE portfolio=%s AND NOT hypothetical AND status='closed'""",
-        (day, week, day, week, book),
+        FROM virtual_trades WHERE portfolio=%s AND NOT hypothetical AND status='closed'
+        AND session IN (
+            SELECT prior.session FROM experiment_days prior JOIN experiment_days current_day
+              ON current_day.session=%s AND prior.session<=current_day.session
+              AND (prior.mapping,prior.strategy,prior.model,prior.settings) IS NOT DISTINCT FROM
+                  (current_day.mapping,current_day.strategy,current_day.model,current_day.settings)
+        )""",
+        (day, week, day, week, book, day),
     ).fetchone()
     active = conn.execute(
         """SELECT * FROM virtual_trades WHERE portfolio=%s AND NOT hypothetical
@@ -80,7 +86,7 @@ def capacity(conn, book, sector, day, fx):
     equity = (
         allocation
         + totals["pnl"]
-        + sum((r["mark"] - r["entry"]) * r["quantity"] * fx for r in active)
+        + sum((r["mark"] * fx - r["entry"] * r["entry_fx"]) * r["quantity"] for r in active)
     )
     gross = sum(r["mark"] * r["quantity"] * fx for r in active)
     return risk.Capacity(

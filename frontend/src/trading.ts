@@ -260,6 +260,7 @@ export type Report = {
     eligible: boolean;
   }[];
   daily: {
+    cohort: string;
     mapping: string;
     strategy: string;
     session: string;

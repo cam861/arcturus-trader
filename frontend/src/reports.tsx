@@ -141,9 +141,7 @@ function Performance({ report }: { report: Report }) {
     point[day.portfolio] = number(day[metric]);
     byDate.set(day.session, point);
   }
-  const mappings = new Set(report.daily.map((d) => d.mapping));
-  const strategies = new Set(report.daily.map((d) => d.strategy));
-  const mixed = mappings.size > 1 || strategies.size > 1;
+  const mixed = new Set(report.daily.map((d) => d.cohort)).size > 1;
   const points = Array.from(byDate.keys())
     .sort()
     .map((k) => byDate.get(k)!);
@@ -176,7 +174,7 @@ function Performance({ report }: { report: Report }) {
         <Message>
           <strong>Insufficient evidence for review. </strong>
           {mixed
-            ? "Multiple strategies or feed mappings appear in this period. Narrow the dates to a single cohort. "
+            ? "Strategy, feed or analyst settings changed during this period. Narrow the dates to a single cohort. "
             : null}
           Each portfolio needs 60 complete sessions and 200 closed trades under
           one strategy, feed mapping, model and settings. Unsettled costs or
