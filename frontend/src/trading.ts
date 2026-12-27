@@ -211,6 +211,9 @@ export type Feed = {
     vwap: Value;
   }[];
   qualification: DayCheck & {
+    dates?: string[];
+    reviewed_at?: Value;
+    total_symbol_days?: number;
     status: "Pass" | "Fail" | "Inconclusive";
     reason: string;
     sessions: number;

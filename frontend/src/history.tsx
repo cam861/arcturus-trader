@@ -174,7 +174,10 @@ export function History({
     timeZone: "America/New_York",
   }).format(new Date());
   const latest = dateShift(today, -1);
-  const [start, setStart] = useState(() => dateShift(today, -30));
+  const dates = qualification
+    ? state.feed.qualification.dates?.filter((day) => day < today)
+    : undefined;
+  const [start, setStart] = useState(() => dates?.[0] ?? dateShift(today, -30));
   const ready =
     state.worker_online && state.massive_configured && state.store.ready;
   return (
@@ -261,7 +264,7 @@ export function History({
                 type="date"
                 className="h-10"
                 name="end"
-                defaultValue={latest}
+                defaultValue={dates?.at(-1) ?? latest}
                 min={start}
                 max={
                   start && dateShift(start, 365) < latest

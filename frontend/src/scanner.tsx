@@ -274,12 +274,24 @@ function Qualification({ feed }: { feed: Feed }) {
           ]}
         />
         <div className="space-y-1 border-t pt-3 text-xs text-muted-foreground">
+          {!!q.dates?.length && (
+            <p>
+              Frozen sessions · {q.dates[0]} – {q.dates.at(-1)}
+            </p>
+          )}
+          {q.reviewed_at && <p>Last review · {timestamp(q.reviewed_at)}</p>}
           <span>Mapping digest</span>
           <p className="select-all font-mono wrap-anywhere text-foreground">
             {feed.mapping || "Unavailable"}
           </p>
         </div>
       </Card>
+      {q.total_symbol_days != null && q.days.length < q.total_symbol_days && (
+        <p className="text-xs text-muted-foreground">
+          Showing the latest {q.days.length} of {q.total_symbol_days}{" "}
+          symbol-days. Download the JSON report for all comparisons.
+        </p>
+      )}
       {!!q.days.length && (
         <Records
           title="Session comparisons"
