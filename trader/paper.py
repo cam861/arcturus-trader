@@ -922,21 +922,15 @@ def tick(guard, account):
         ):
             stop(guard, "Worker epoch or storage changed.")
         if run and not run["stopped"]:
-            from . import engine
+            from . import engine, feed
 
-            # Revoke pending exposure on lost data qualification. Exit management
-            # never depends on AI availability, feed freshness or entry permissions.
-            state = guard.execute("""SELECT f.mapping,f.status,f.updated,r.report->>'status' AS review,r.at
-                FROM feed_state f LEFT JOIN LATERAL (SELECT report,at FROM feed_reviews
-                    WHERE mapping=f.mapping ORDER BY at DESC LIMIT 1) r ON true""").fetchone()
-            now = datetime.now(UTC)
+            # Include current-day recording gaps and review expiry, independently
+            # of the activation check. Exits never need an AI or feed approval.
+            state = feed.snapshot(guard)
             if (
-                not state
-                or state["mapping"] != run["mapping"]
-                or state["review"] != "Pass"
+                state["mapping"] != run["mapping"]
+                or state["qualification"]["status"] != "Pass"
                 or state["status"] != "streaming"
-                or state["at"] < now - timedelta(minutes=30)
-                or state["updated"] < now - timedelta(seconds=10)
                 or engine.REVIEWED != run["mapping"]
             ):
                 stop(guard, "Market data or reviewed mapping expired.")

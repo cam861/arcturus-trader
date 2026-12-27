@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 from contextlib import contextmanager
 from http.client import HTTPSConnection
@@ -19,7 +20,10 @@ def reference(intent_id, leg):
 def prepare(account):
     """Verify the signed-in session and authenticate the actual socket before dispatch."""
     require(
-        config.PROFILE == "paper" and valid_account(account, "paper"), "Paper session required."
+        config.PROFILE == "paper"
+        and os.getenv("PAPER_EXECUTION") == "enabled"
+        and valid_account(account, "paper"),
+        "Paper session required.",
     )
     gateway = broker._Gateway(config.GATEWAY, account, config.PIN)
     broker._check_session(**gateway.read("status"))
@@ -39,7 +43,10 @@ def prepare(account):
 
 def request(account, order, kind):
     require(
-        config.PROFILE == "paper" and valid_account(account, "paper"), "Paper session required."
+        config.PROFILE == "paper"
+        and os.getenv("PAPER_EXECUTION") == "enabled"
+        and valid_account(account, "paper"),
+        "Paper session required.",
     )
     base = f"/v1/api/iserver/account/{account}"
     if kind in ("cancel_entry", "cancel_stop"):
