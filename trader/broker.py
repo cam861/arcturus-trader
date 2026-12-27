@@ -19,6 +19,8 @@ class BrokerError(Exception):
 
 
 _LOGIN = "Sign in to IBKR Client Portal Gateway and complete MFA, then reconnect."
+_PENDING = "IBKR brokerage session is not ready. Wait a few seconds, then reconnect."
+_COMPETING = "Resolve the competing IBKR session first."
 _MISMATCH = "Account mismatch. Check the selected IBKR account and deployment profile."
 _INVALID = "Incomplete IBKR snapshot. Check the gateway session and reconcile again."
 _MAX_RESPONSE = 8 * 1024 * 1024
@@ -34,10 +36,13 @@ def _check_account(account: str, profile: str):
     _require(valid_account(account, profile), _MISMATCH)
 
 
-def _check_session(*, authenticated=None, connected=None, competing=None, **_metadata):
-    _require(competing is not True, "Resolve the competing IBKR session first.")
+def _check_session(
+    *, authenticated=None, connected=None, competing=None, established=True, **_metadata
+):
+    _require(competing is not True, _COMPETING)
     _require(authenticated is True and connected is True, _LOGIN)
     _require(competing is False)
+    _require(established is True, _PENDING)
 
 
 def _check_selected(accounts: dict, account: str):
@@ -49,7 +54,7 @@ def _check_selected(accounts: dict, account: str):
 
 
 class _Gateway:
-    """Allow only fixed observation routes. No redirects, proxies or cookie persistence."""
+    """Fixed observation and session routes. No redirects, proxies or cookie persistence."""
 
     def __init__(self, url: str, account: str, fingerprint: str | None):
         config_error = "Configure the local HTTPS Client Portal Gateway URL."
@@ -88,6 +93,7 @@ class _Gateway:
             "portfolio": "portfolio/accounts",
             "summary": f"portfolio/{account}/summary",
             "ledger": f"portfolio/{account}/ledger",
+            "usd_aud": "iserver/exchangerate?source=USD&target=AUD",
             "positions": f"portfolio/{account}/positions/{{page}}",
             "orders": f"iserver/account/orders?accountId={account}",
             "fills": f"iserver/account/trades?accountId={account}",
@@ -97,8 +103,25 @@ class _Gateway:
 
     def read(self, name: str, page: int = 0):
         _require(type(page) is int and page >= 0)
-        path = "/v1/api/" + self.routes[name].format(page=page)
-        method = "POST" if name == "status" else "GET"
+        if name not in self.routes:
+            raise KeyError(name)
+        return self._request(name, page)
+
+    def initialize(self):
+        # Never displace another IBKR session, even if it started after our status check.
+        result = self._request("initialize", 0)
+        _require(result.get("competing") is not True, _COMPETING)
+        time.sleep(2)  # IBKR requires a pause before the next /iserver call.
+
+    def _request(self, name, page):
+        if name == "initialize":
+            method = "POST"
+            path = "/v1/api/iserver/auth/ssodh/init"
+            body = b'{"publish":true,"compete":false}'
+        else:
+            method = "POST" if name == "status" else "GET"
+            path = "/v1/api/" + self.routes[name].format(page=page)
+            body = None
         # Stay below the gateway's ten requests per second, even over loopback.
         time.sleep(max(0, self.next_request - time.monotonic()))
         self.next_request = time.monotonic() + 0.15
@@ -118,11 +141,10 @@ class _Gateway:
                     "IBKR certificate mismatch. Verify the gateway fingerprint locally.",
                 )
             # IBKR can return HTTP 403 for requests without a User-Agent, even after login.
-            conn.request(
-                method,
-                path,
-                headers={"Accept": "application/json", "User-Agent": "ArcturusTrader/0.1.0"},
-            )
+            headers = {"Accept": "application/json", "User-Agent": "ArcturusTrader/0.1.0"}
+            if body is not None:
+                headers["Content-Type"] = "application/json"
+            conn.request(method, path, body=body, headers=headers)
             with conn.getresponse() as response:
                 _require(
                     response.status not in (401, 403) and not 300 <= response.status < 400, _LOGIN
@@ -130,10 +152,36 @@ class _Gateway:
                 _require(
                     response.status != 429, "IBKR pacing limit reached. Wait before reconciling."
                 )
+                if name == "usd_aud" and response.status != 200:
+                    # A missing conversion blocks new entries, not account reconciliation.
+                    return {}
+                if name == "initialize" and response.status != 200:
+                    # Recognize only the documented error. Never forward broker text.
+                    if response.status == 500:
+                        try:
+                            failure = json.loads(response.read(4096))
+                        except (ValueError, RecursionError):
+                            failure = None
+                        if failure == {"error": "failed to generate sso dh token"}:
+                            raise BrokerError(
+                                "IBKR could not issue a paper sign-in token (HTTP 500). "
+                                "Check your paper credentials and sign in again at the gateway."
+                            )
+                    raise BrokerError(
+                        f"IBKR could not start the paper brokerage session (HTTP {response.status}). "
+                        "Check IBKR service availability, then reconnect."
+                    )
                 _require(response.status == 200, "IBKR gateway unavailable. Check the session.")
                 data = response.read(_MAX_RESPONSE + 1)
                 _require(len(data) <= _MAX_RESPONSE)
-        result = json.loads(data, parse_float=Decimal)
+        try:
+            result = json.loads(data, parse_float=Decimal)
+        except ValueError:
+            if name == "usd_aud":
+                return {}
+            raise
+        if name == "usd_aud":
+            return result if isinstance(result, dict) and not result.get("error") else {}
         _require(isinstance(result, (dict, list)))
         if isinstance(result, dict):
             _require(not result.get("error"))
@@ -246,12 +294,16 @@ def _fills(gateway: _Gateway, account: str):
     ]
 
 
-def _balances(gateway: _Gateway, account: str):
+def _portfolio(gateway: _Gateway, account: str):
     # /portfolio/accounts must be requested before portfolio endpoints.
     portfolio = gateway.read("portfolio")
     _require(isinstance(portfolio, list))
     matched = [row for row in portfolio if (row.get("accountId") or row.get("id")) == account]
     _require(len(matched) == 1, _MISMATCH)
+    return matched[0]
+
+
+def _balances(gateway: _Gateway, account: str, portfolio: dict):
     summary = gateway.read("summary")
     ledger = gateway.read("ledger")
     base = ledger["BASE"]
@@ -265,7 +317,7 @@ def _balances(gateway: _Gateway, account: str):
     net = amount("netliquidation")
     _require(net is not None)
     return {
-        "currency": _label(matched[0].get("currency") or summary["netliquidation"].get("currency")),
+        "currency": _label(portfolio.get("currency") or summary["netliquidation"].get("currency")),
         "net_liquidation": net,
         "available_funds": amount("availablefunds"),
         "buying_power": amount("buyingpower"),
@@ -283,24 +335,54 @@ def _balances(gateway: _Gateway, account: str):
     }
 
 
-def observe(url: str, account: str, profile: str, fingerprint: str | None = None) -> dict:
+def observe(
+    url: str, account: str, profile: str, fingerprint: str | None = None, *, connect=False
+) -> dict:
     """Obtain a fresh, all-or-nothing observation. Never select accounts or switch sessions."""
     try:
         profile = profile.lower()
         _check_account(account, profile)
         gateway = _Gateway(url, account, fingerprint)
         started = datetime.now(UTC)
-        _check_session(**gateway.read("status"))
+        status = gateway.read("status")
+        portfolio = None
+        if (
+            connect
+            and profile == "paper"
+            and status.get("authenticated") is False
+            and status.get("competing") is False
+            and type(status.get("connected")) is bool
+        ):
+            # Portfolio access proves the gateway login can see this exact paper account.
+            portfolio = _portfolio(gateway, account)
+            gateway.initialize()
+            status = gateway.read("status")
+            _require(status.get("competing") is not True, _COMPETING)
+            _require(status.get("authenticated") is True, _PENDING)
+        _check_session(**status)
         _check_selected(gateway.read("accounts"), account)
+        # IBKR permits one portfolio/accounts request per five seconds.
+        if portfolio is None:
+            portfolio = _portfolio(gateway, account)
         snapshot = {
             "account": "••••" + account[-4:],
             "profile": profile,
             "synced_at": started.isoformat(),
-            **_balances(gateway, account),
+            **_balances(gateway, account, portfolio),
             "positions": _positions(gateway, account),
             "orders": _orders(gateway, account),
             "fills": _fills(gateway, account),
         }
+        # IBKR may omit currencies with no cash balance. Keep FX separate from holdings.
+        if profile == "paper" and snapshot["currency"] in ("AUD", "USD"):
+            other = "USD" if snapshot["currency"] == "AUD" else "AUD"
+            if not any(
+                row["currency"] == other and Decimal(row["fx_rate"] or 0) > 0
+                for row in snapshot["cash"]
+            ):
+                rate = _number(gateway.read("usd_aud").get("rate"))
+                if rate and Decimal(rate) > 0:
+                    snapshot["usd_aud"] = rate
         # Discard the whole observation on a mid-read session or account change.
         _check_selected(gateway.read("accounts"), account)
         _check_session(**gateway.read("status"))

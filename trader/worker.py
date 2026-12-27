@@ -11,10 +11,12 @@ from . import alerts, analyst, broker, config, db, engine, feed, history, paper,
 from .telemetry import operation
 
 
-def observe(account, epoch):
+def observe(account, epoch, *, connect):
     try:
         with operation("ibkr.observe"):
-            result = broker.observe(config.GATEWAY, account, config.PROFILE, config.PIN)
+            result = broker.observe(
+                config.GATEWAY, account, config.PROFILE, config.PIN, connect=connect
+            )
         error = None
     except broker.BrokerError as exc:
         error = str(exc)
@@ -67,7 +69,7 @@ def monitor(account):
             )
             if time.monotonic() - last >= period:
                 last = time.monotonic()
-                observe(account, state["epoch"])
+                observe(account, state["epoch"], connect=idle and status == "connecting")
 
 
 def supervised(target, *args):

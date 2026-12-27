@@ -42,6 +42,16 @@ def test_fx_needs_a_real_conversion():
         ) == D("1.6")
 
 
+def test_ibkr_exchange_rate_when_ledger_has_only_aud():
+    snapshot = {"currency": "AUD", "cash": [{"currency": "AUD", "fx_rate": "1"}]}
+    for invalid in (None, "0", "-1", "NaN", "Infinity", "bad"):
+        assert strategy.fx_rate({**snapshot, "usd_aud": invalid}) is None
+    snapshot["usd_aud"] = "1.53463682"
+    assert strategy.fx_rate(snapshot) == "1.53463682"
+    snapshot["cash"].append({"currency": "USD", "fx_rate": "1.6"})
+    assert strategy.fx_rate(snapshot) == "1.6"
+
+
 def test_calendar_and_context_boundaries():
     assert strategy.hours(date(2026, 1, 1)) is None
     start, end = strategy.hours(date(2026, 11, 27))

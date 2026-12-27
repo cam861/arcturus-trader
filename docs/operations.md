@@ -23,7 +23,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
    arcturus_paper ps -a
    ```
 
-5. Sign in at the gateway and connect from **Accounts** in the [paper console](http://127.0.0.1:8080). Check the masked account and broker balances. Open **Scanner** during regular trading hours. Confirm real-time bid, ask, last, age and the advancing chart against IBKR. Check the USD/AUD ledger. Missing FX cannot be replaced by an assumed rate.
+5. Sign in at the gateway and connect from **Accounts** in the [paper console](http://127.0.0.1:8080). Check the masked account and broker balances. Open **Scanner** during regular trading hours. Confirm real-time bid, ask, last, age and the advancing chart against IBKR. Check the IBKR USD/AUD rate. Missing FX cannot be replaced by an assumed rate.
 6. Follow the [feed review](feed.md). Verify IBKR volume units and add the explicit multiplier. Choose a future first date in `FEED_START` and recreate the services **before the open**. Record the digest and frozen dates. Download unadjusted minute history for the preceding 20 sessions and then each completed observation session for every symbol, including the benchmark. Keep recording and reviewing subsequent sessions. Download the full JSON from Scanner to review gaps and signal differences. Changing the mapping requires a new window.
 
 **A live connection does not authorise an order.** The test requires 20 full sessions. Missing evidence, an expired review or an inconclusive comparison blocks paper activation. There is no bypass. The sampled IBKR feed may fail these thresholds.

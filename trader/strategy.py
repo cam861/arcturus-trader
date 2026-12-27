@@ -4,6 +4,7 @@ import itertools
 import os
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
+from decimal import InvalidOperation
 from functools import lru_cache
 from statistics import pstdev
 
@@ -52,14 +53,18 @@ def continuous(rows, opening):
 
 
 def fx_rate(snapshot):
-    """Derive AUD per USD from one broker ledger. Never assume parity."""
+    """Use the ledger first, then IBKR's USD-to-AUD rate from this same observation."""
     if not snapshot:
         return None
     rates = {c["currency"]: D(c["fx_rate"]) for c in snapshot["cash"] if c["fx_rate"]}
     rates[snapshot["currency"]] = D(1)
-    if not all(rates.get(c, 0) > 0 for c in ("AUD", "USD")):
+    if all(rates.get(c, 0) > 0 for c in ("AUD", "USD")):
+        return str(rates["USD"] / rates["AUD"])
+    try:
+        rate = D(snapshot.get("usd_aud") or "0")
+    except (InvalidOperation, TypeError):
         return None
-    return str(rates["USD"] / rates["AUD"])
+    return str(rate) if rate.is_finite() and rate > 0 else None
 
 
 def valid_quote(row, now=None):
