@@ -26,7 +26,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    |---|---|
    | Arcturus Trader Paper Owner | Generated console `password` and Argon2id `owner_hash`. Keep the pair in sync. |
    | Arcturus Trader Paper Service | Generated `db_password` and `session_key`. Changing the vault field alone cannot rotate an existing PostgreSQL password. |
-   | IBKR | Set `ibkr_account` to the exact paper account ID, including the DU prefix. |
+   | IBKR | Set `ibkr_account` to the exact paper account ID, including its DU or DUR prefix. |
    | Massive | Set `massive_key` to the API key for historical stock bars. |
 
    Provisioning preserves existing items. Bootstrap reads `IBKR/ibkr_account` and `Massive/massive_key` directly from the selected vault. If you used the earlier combined Paper Providers item, move its values into those two fields before upgrading. A new installation can leave either field set to `UNSET` to disable that integration. A missing item or unreadable field stops bootstrap.

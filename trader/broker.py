@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
+from .accounts import redact_accounts, valid_account
+
 
 class BrokerError(Exception):
     """Safe operator feedback. Never include a URL, broker message or raw ID."""
@@ -29,8 +31,7 @@ def _require(condition, message=_INVALID):
 
 def _check_account(account: str, profile: str):
     # Personal accounts only. Reject ambiguous aliases and unsupported account types.
-    prefix = {"live": "U", "paper": "DU"}.get(profile)
-    _require(prefix and re.fullmatch(prefix + r"[0-9]{5,12}", account), _MISMATCH)
+    _require(valid_account(account, profile), _MISMATCH)
 
 
 def _check_session(*, authenticated=None, connected=None, competing=None, **_metadata):
@@ -152,7 +153,7 @@ def _label(value) -> str | None:
     if value is None or value == "":
         return None
     _require(isinstance(value, (str, int)))
-    return re.sub(r"(?:DU|U)[0-9]{5,}", "••••", str(value))
+    return redact_accounts(str(value))
 
 
 def _trade_time(epoch_ms) -> str | None:

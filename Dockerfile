@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir uv==0.13.9 && uv sync --locked --no-dev --no-inst
 
 FROM base AS vault
 COPY --from=op /usr/local/bin/op /usr/local/bin/op
+COPY trader/__init__.py trader/accounts.py trader/
 COPY ops/vault.py .
 ENTRYPOINT ["python","vault.py"]
 CMD ["bootstrap"]

@@ -17,10 +17,13 @@ from trader.broker import (
 class GatewayPolicy(unittest.TestCase):
     def test_profile_and_exact_id_format(self):
         _check_account("DU1234567", "paper")
+        _check_account("DUR123456", "paper")
         _check_account("U1234567", "live")
         for account, profile in [
             ("U1234567", "paper"),
             ("DU1234567", "live"),
+            ("DUR123456", "live"),
+            ("DURR123456", "paper"),
             ("U1234567", "unknown"),
             ("", "paper"),
             ("U1234567/..", "live"),
@@ -94,3 +97,4 @@ class ObservationSafety(unittest.TestCase):
     def test_account_id_redaction(self):
         self.assertNotIn("1234567", _label("DU1234567"))
         self.assertNotIn("1234567", _label("U1234567"))
+        self.assertEqual(_label("Account DUR123456"), "Account ••••")

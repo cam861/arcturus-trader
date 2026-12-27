@@ -2,7 +2,6 @@
 
 import json
 import os
-import re
 import secrets
 import subprocess
 import sys
@@ -10,6 +9,8 @@ from pathlib import Path
 
 import pyotp
 from argon2 import PasswordHasher
+
+from trader.accounts import valid_account
 
 
 def op(*args, template=None):
@@ -55,9 +56,9 @@ def read_field(title, field):
 def read_providers(prefix, live):
     fields = {key: read_field(title, key) for key, title in provider_items(prefix, live).items()}
     account = fields["ibkr_account"]
-    expected = "U" if live else "DU"
-    if account and not re.fullmatch(expected + r"[0-9]{5,12}", account):
-        raise SystemExit(f"ibkr_account must be a standard {expected} account for this profile.")
+    profile = "live" if live else "paper"
+    if account and not valid_account(account, profile):
+        raise SystemExit(f"ibkr_account does not match the {profile} profile.")
     return fields
 
 

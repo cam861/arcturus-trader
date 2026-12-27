@@ -23,7 +23,7 @@ The worker reads one account through an authenticated [IBKR Client Portal Gatewa
          GATEWAY_CERT_SHA256: "REPLACE_WITH_VERIFIED_SHA256"
    ```
 
-5. Add the **exact account ID** in 1Password. For paper, use the `IBKR` item and field `ibkr_account`. For production observation use the separate live vault, `Arcturus Trader Live Providers` and the same field name. This release supports individual IDs with the paper prefix `DU` or live prefix `U` followed by 5–12 digits. Aliases, adviser accounts and account groups are unsupported. Keep broker passwords and MFA codes out of Arcturus.
+5. Add the **exact account ID** in 1Password. For paper, use the `IBKR` item and field `ibkr_account`. For production observation use the separate live vault, `Arcturus Trader Live Providers` and the same field name. This release supports individual IDs with paper prefix `DU` or `DUR`, or live prefix `U`, followed by 5–12 digits. Aliases, adviser accounts and account groups are unsupported. Keep broker passwords and MFA codes out of Arcturus.
 6. Open [the local gateway login](https://localhost:5000) in the host browser. Select the intended mode, sign in and complete IBKR's authentication. Use read-only broker permissions for production. Keep environments isolated and use a separate gateway session for each. IBKR can require periodic interactive reauthentication.
 
 ## Check a real account
