@@ -1,3 +1,4 @@
+import type { PaperRun, Feed, Usage, Decision, Candidate } from "@/trading";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 export type Profile = "paper" | "live";
@@ -66,6 +67,11 @@ export interface Job extends HistoryInput {
   };
 }
 export interface State {
+  run: PaperRun;
+  feed: Feed;
+  usage: Usage;
+  scanner: Candidate[];
+  decisions: Decision[];
   profile: Profile;
   account: string | null;
   csrf: string;
@@ -88,21 +94,31 @@ export interface State {
   events: { at: string; action: string; detail: string }[];
 }
 
+type Payload =
+  | (HistoryInput & { rights_confirmed: true })
+  | { mapping: string }
+  | { confirmation: string };
 export type Command =
-  "connect" | "disconnect" | "reconcile" | "history" | "stop" | "logout";
+  | "start"
+  | "flatten"
+  | "connect"
+  | "disconnect"
+  | "reconcile"
+  | "history"
+  | "stop"
+  | "logout";
 interface Owner {
   password: string;
   otp?: string;
 }
 export type Controls = {
   disabled: boolean;
-  run: (
-    command: Command,
-    body?: HistoryInput & { rights_confirmed: true },
-  ) => Promise<void>;
+  run: (command: Command, body?: Payload) => Promise<void>;
 };
 const confirmation: Record<Command, string> = {
-  stop: "Entries are off. Existing IBKR positions and orders are unchanged.",
+  start: "Paper start acknowledged. Check run status and entry restrictions.",
+  flatten: "Flatten requested. Check IBKR for remaining positions and orders.",
+  stop: "Stop acknowledged. Verify working orders and remaining exposure in IBKR.",
   connect: "Connection requested. Waiting for a verified snapshot.",
   disconnect: "Observation disconnected.",
   history: "Download requested. Track progress in recent requests.",
@@ -123,7 +139,7 @@ export function useSession() {
   const request = useCallback(
     async (
       action: "state" | "login" | Command,
-      body?: Owner | HistoryInput,
+      body?: Owner | Payload,
       current?: State,
     ) => {
       const polling = action === "state";
@@ -193,7 +209,7 @@ export function useSession() {
           setNotice({
             error: true,
             text:
-              action === "stop"
+              ["stop", "flatten"].includes(action) && !responded
                 ? "Unconfirmed. Inspect your positions and orders in IBKR directly."
                 : error instanceof Error && error.name === "Error"
                   ? error.message
@@ -217,7 +233,7 @@ export function useSession() {
     let timer: number;
     async function poll() {
       await request("state");
-      if (!cancelled) timer = window.setTimeout(poll, 5000);
+      if (!cancelled) timer = window.setTimeout(poll, 2000);
     }
     void poll();
     window.addEventListener("focus", sync);
@@ -242,10 +258,7 @@ export function useSession() {
     login: (body: Owner) => request("login", body),
     dismiss: () => setNotice(undefined),
     controls: {
-      run: (
-        command: Command,
-        body?: HistoryInput & { rights_confirmed: true },
-      ) => request(command, body, state),
+      run: (command: Command, body?: Payload) => request(command, body, state),
       disabled: offline || pending,
     },
   };

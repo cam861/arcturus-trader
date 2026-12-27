@@ -81,3 +81,99 @@ export function age(iso: string, now: Date) {
     return Math.floor(seconds / 60) + "m " + (seconds % 60) + "s";
   return Math.floor(seconds / 3600) + "h";
 }
+
+import {
+  CircleCheck,
+  CircleAlert,
+  Clock3,
+  CircleMinus,
+  CircleX,
+} from "lucide-react";
+
+export function Status({ status }: { status: string }) {
+  const normal = status.toLowerCase();
+  const [Icon, tone] = [
+    "passed",
+    "pass_check",
+    "accepted",
+    "accept",
+    "qualified",
+    "protected",
+    "ready",
+    "filled",
+    "active",
+    "real-time",
+  ].includes(normal)
+    ? ([CircleCheck, "text-success"] as const)
+    : [
+          "failed",
+          "unprotected",
+          "error",
+          "rejected",
+          "cancelled",
+          "fail",
+        ].includes(normal)
+      ? ([CircleX, "text-destructive"] as const)
+      : [
+            "blocked",
+            "expired",
+            "unqualified",
+            "inconclusive",
+            "stale",
+            "delayed",
+            "gap",
+          ].includes(normal)
+        ? ([CircleAlert, "text-warning"] as const)
+        : ["pending", "waiting", "running", "submitted"].includes(normal)
+          ? ([Clock3, "text-info"] as const)
+          : ([CircleMinus, "text-muted-foreground"] as const);
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1.5 text-xs font-medium capitalize",
+        tone,
+      )}
+    >
+      <Icon className="size-3.5 shrink-0" aria-hidden />
+      {normal.replaceAll("_", " ")}
+    </span>
+  );
+}
+
+export function Stats({ values }: { values: [string, ReactNode][] }) {
+  return (
+    <dl className="grid min-w-0 grid-cols-[repeat(auto-fit,minmax(min(9rem,100%),1fr))] gap-x-4 gap-y-3">
+      {values.map(([label, value]) => (
+        <div key={label}>
+          <dt className="mb-1 text-xs text-muted-foreground">{label}</dt>
+          <dd className="font-mono text-sm font-medium wrap-anywhere">
+            {value ?? "—"}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function Loading({
+  error,
+  retry,
+}: {
+  error?: string;
+  retry: () => void;
+}) {
+  if (error)
+    return (
+      <Message>
+        {error}{" "}
+        <Button variant="link" size="sm" onClick={retry}>
+          Retry
+        </Button>
+      </Message>
+    );
+  return (
+    <p role="status" className="text-muted-foreground">
+      Loading…
+    </p>
+  );
+}

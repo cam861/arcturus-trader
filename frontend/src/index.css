@@ -2,6 +2,7 @@
 @import "@fontsource-variable/geist-mono";
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "@xyflow/react/dist/style.css" layer(base);
 
 @custom-variant dark (&:where(.dark, .dark *));
 @theme inline {
@@ -96,5 +97,26 @@
       transition-duration: 0s !important;
       animation-duration: 0s !important;
     }
+  }
+}
+
+@media print {
+  :root,
+  .dark {
+    color-scheme: light;
+    --background: white;
+    --card: white;
+    --foreground: black;
+    --subtle: #333;
+    --border: #bbb;
+  }
+  [data-slot="sidebar"],
+  main > header,
+  button,
+  [type="search"] {
+    display: none !important;
+  }
+  [data-slot="card"] {
+    break-inside: avoid;
   }
 }
