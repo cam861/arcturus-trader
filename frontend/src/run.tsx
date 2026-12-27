@@ -109,6 +109,13 @@ export function Exposure({ state }: { state: State }) {
           immediately.
         </Message>
       )}
+      {intents
+        .filter((i) => i.problem)
+        .map((i) => (
+          <Message key={i.id}>
+            {i.symbol} · {i.problem}
+          </Message>
+        ))}
       <Records
         title="Unresolved strategy orders"
         rows={intents}
@@ -155,6 +162,11 @@ export function Run({ state, controls }: Props) {
     !state.worker_online ||
     state.broker_status !== "connected" ||
     !state.account ||
+    !state.store.ready ||
+    !state.broker ||
+    Date.now() - Date.parse(state.broker.synced_at) > 90000 ||
+    (!run.running && run.intents.length > 0) ||
+    feed.qualification.status !== "Pass" ||
     !feed.mapping ||
     run.flattening,
   );
@@ -201,6 +213,10 @@ export function Run({ state, controls }: Props) {
         </div>
         <Stats
           values={[
+            ["Equity AUD", formatted(run.equity_aud)],
+            ["Day loss AUD", formatted(run.day_loss_aud)],
+            ["Week loss AUD", formatted(run.week_loss_aud)],
+            ["Open risk AUD", formatted(run.open_risk_aud)],
             ["Reserved AUD", formatted(run.reserved_aud)],
             ["Open intents", run.intents.length],
             [

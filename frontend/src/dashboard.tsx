@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import {
   BookOpen,
   Radar,
+  Workflow,
   ChartNoAxesCombined,
   Database,
   LayoutDashboard,
@@ -32,10 +33,12 @@ import type { Controls, State } from "@/api";
 import { cn } from "@/utils";
 
 import { engine } from "@/run";
+import { Decisions } from "@/decisions";
 const Scanner = lazy(() => import("@/scanner"));
 const pages = {
   overview: { title: "Overview", icon: LayoutDashboard },
   scanner: { title: "Scanner", icon: Radar },
+  decisions: { title: "Decisions", icon: Workflow },
   accounts: { title: "Accounts", icon: WalletCards },
   portfolio: { title: "Orders & positions", icon: ChartNoAxesCombined },
   history: { title: "Market data", icon: Database },
@@ -43,7 +46,7 @@ const pages = {
 };
 type Page = keyof typeof pages;
 function pageFromHash(): Page {
-  const page = location.hash.slice(1);
+  const page = location.hash.slice(1).split("/")[0];
   return Object.hasOwn(pages, page) ? (page as Page) : "overview";
 }
 
@@ -112,11 +115,12 @@ interface Props {
   offline: boolean;
 }
 export function Dashboard({ state, controls, message, theme, offline }: Props) {
-  const [page, setPage] = useState(pageFromHash);
+  const [hash, setHash] = useState(location.hash);
+  const page = pageFromHash();
   const [now, setNow] = useState(() => new Date());
   useEffect(() => {
     function navigate() {
-      setPage(pageFromHash());
+      setHash(location.hash);
       window.scrollTo(0, 0);
     }
     const timer = setInterval(() => setNow(new Date()), 1000);
@@ -207,6 +211,9 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
           </Suspense>
           {page === "overview" && (
             <Overview state={state} controls={controls} />
+          )}
+          {page === "decisions" && (
+            <Decisions rows={state.decisions} id={hash.split("/")[1]} />
           )}
           {page === "accounts" && (
             <Accounts state={state} controls={controls} />

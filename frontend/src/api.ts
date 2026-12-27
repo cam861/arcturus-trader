@@ -209,7 +209,8 @@ export function useSession() {
           setNotice({
             error: true,
             text:
-              ["stop", "flatten"].includes(action) && !responded
+              action === "stop" ||
+              (["start", "flatten"].includes(action) && !responded)
                 ? "Unconfirmed. Inspect your positions and orders in IBKR directly."
                 : error instanceof Error && error.name === "Error"
                   ? error.message

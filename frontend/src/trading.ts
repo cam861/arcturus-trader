@@ -11,6 +11,10 @@ export interface PaperRun {
   flattening: boolean;
   confirmation: Value;
   reserved_aud: Value;
+  equity_aud: Value;
+  day_loss_aud: Value;
+  week_loss_aud: Value;
+  open_risk_aud: Value;
   intents: {
     id: string;
     symbol: string;
@@ -19,6 +23,7 @@ export interface PaperRun {
     protected: number;
     status: string;
     risk_aud: Value;
+    problem: Value;
     entry: Value;
     stop: Value;
     sector: string;

@@ -1,3 +1,4 @@
+import { DecisionRows } from "@/decisions";
 import { engine, Run, Exposure } from "@/run";
 import { ArrowRight, Cable, RefreshCw, Unplug } from "lucide-react";
 import type { Broker, Controls, State } from "@/api";
@@ -295,6 +296,7 @@ export function Overview({ state, controls }: Props) {
           <Orders broker={state.broker} />
         </>
       )}
+      <DecisionRows rows={state.decisions.slice(0, 5)} />
       <Journal events={state.events.slice(0, 5)} />
     </>
   );
