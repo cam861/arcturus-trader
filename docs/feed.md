@@ -1,0 +1,52 @@
+# IBKR streaming and qualification
+
+The Client Portal Web API provides **sampled market updates**. This implementation records the stream for observation and measures whether it agrees with the unadjusted Massive minute history used by the scanner. A broker login, market data rights and completed evidence are still required. Starting the feed never submits an order.
+
+## Before collecting evidence
+
+1. Confirm streaming subscriptions, paper sharing, private recording and analysis rights. Complete the [gateway setup](ibkr.md) and [shared drive registration](history.md). Disable execution during observation. Keep the operator's computer awake and its clock synchronized.
+2. Select a stable US equity universe with a benchmark, multiple listing networks, active opens and at least two stocks per sector used in peer comparisons. Verify each contract ID, ticker, asset class, currency and units with IBKR. The worker only supports exact ticker matches. Omit instruments requiring a mapping it cannot verify.
+3. Add non-secret settings to the worker's environment in the local Compose override. Keep the vault bootstrap file unchanged. The example shows the syntax. Replace the contracts and date with the verified universe and a future start date.
+
+```yaml
+services:
+  worker:
+    environment:
+      FEED_CONIDS: "SPY:756733,AAPL:265598,MSFT:272093"
+      FEED_START: "2027-01-04"
+      FEED_VOLUME_MULTIPLIER: "1"
+      BENCHMARK: "SPY"
+      SECTORS: "SPY:Benchmark,AAPL:Technology,MSFT:Technology"
+```
+
+| Setting | Effect |
+|---|---|
+| `FEED_CONIDS` | Comma-separated symbol and contract pairs. Empty disables the stream. Repeated symbols, repeated IDs and more than 85 contracts are rejected. |
+| `FEED_START` | First date eligible for the frozen 20 full XNYS sessions. Empty permits observation without qualification. The mapping must exist in the journal before the first open. |
+| `FEED_VOLUME_MULTIPLIER` | Set to 1 for cumulative shares or 100 for confirmed 100-share lots in IBKR field 7762. Omission leaves the units unconfirmed and blocks qualification. |
+| `BENCHMARK` | Primary market benchmark, default SPY. Include this symbol in the contracts. |
+| `SECTORS` | Symbol-to-sector assignments used by the scanner. The benchmark uses the reserved label Benchmark. |
+
+Changing the contract set or order, benchmark, sectors, account, profile, store, strategy, mapping, thresholds, units or dates changes the mapping digest. A new mapping needs its own future evidence window. Select a new start date when invalidating a completed cohort.
+
+4. Start the worker, sign in to the local gateway and connect from Accounts **before** the regular session. If the scheduled start has already passed, choose a new future window and preserve the previous results. The worker requires the authenticated, allowlisted and reconciled broker state. The WebSocket uses the same local gateway through `wss://HOST:PORT/v1/api/ws`. It verifies the trusted TLS chain or the configured certificate pin before upgrading, with no HTTP proxy. It relies on the authenticated Client Portal Gateway session. Direct OAuth access to a public IBKR endpoint is unsupported.
+5. Verify each line on the scanner. The worker subscribes via `smd` to symbol, entitlement, last trade, bid, ask and cumulative volume. It prioritizes configured holdings and orders, then benchmarks. It reserves up to 60 new requests in a rolling 600-second period even after restart. Large lists or repeated reconnects require additional lead time. Respect the actual account's available lines and include external TWS usage in capacity planning.
+
+## Interpretation
+
+- Field 6509 must indicate real-time data. Delayed, frozen, incomplete, missing and wrong-symbol updates cannot supply an eligible quote. Bid, ask and last each have an independent clock. The oldest timestamp determines quote age. The dashboard marks data stale after five seconds. The strategy requires a two-sided quote at most two seconds old.
+- Source time is the IBKR update timestamp, in UTC milliseconds. It is a market-data update time and cannot establish exchange execution sequencing. The archive also records local receipt time. Only regular-session updates form bars. Early closes and daylight saving use the XNYS calendar. Gaps longer than five seconds, incomplete volume and resets invalidate affected minutes. A missing minute is never filled with an invented price.
+- OHLC and VWAP are estimates from sampled trades. The worker weights each last price by the observed increase in cumulative volume. Aggregating these values is a proxy for true trade VWAP. It can miss trades, redistribute volume between minute boundaries or differ from consolidated history. The mapping must pass measured comparisons before consideration for paper use.
+- PostgreSQL stores normalized closed minutes for the scanner. A separate bounded queue writes allowlisted raw events as compressed immutable Parquet under `market-data/ibkr/smd/`. The publisher verifies the shared drive and reserves capacity with the same exclusive lock used for history downloads. It publishes `manifests/ibkr/` last and records the digest in PostgreSQL. A lost drive or saturated queue leaves an evidence gap. Reconnecting never backfills the original recording from historical bars.
+
+## Compare and review
+
+Download **unadjusted one-minute** Massive history for the configured symbols for the preceding 20 sessions and then for each completed observation day. Prior-session relative volume uses only uninterrupted prefixes ending at the same regular-session minute. The scanner records the dates and reference digests. History downloads accept dates strictly before today in New York.
+
+The background review runs every ten minutes independently of HTTP, broker and order processing. The scanner returns the last 40 symbol-days. While signed in, open [the complete JSON report](http://127.0.0.1:8080/api/feed/report) on the paper host. The report includes the mapping, frozen calendar, thresholds, observed and reference counts, per-day comparisons, signed outliers and divergent signal timestamps. Failures and missing dates remain in the cohort. Review half-days, halts and daylight-saving transitions separately.
+
+The 95th percentile uses nearest rank. Absolute minute close and cumulative VWAP errors must be at most 2 and 5 basis points respectively. The 95th percentile of absolute session volume error must be at most 5%. Missing expected bars must be below 0.1%. Both feeds run the same opening-range breakout rule. Signal agreement must be at least 98% of the union of triggered keys, with no credit for mutual inactivity. Missing evidence, no triggered signals, unresolved differences or invalid denominators prevent a Pass. The latest subsequent full day is checked for drift.
+
+Paired diagnostics use one share at the next minute open, session-end exit and one basis point per side. Common fills use Massive prices for both signal sets. The observed sensitivity uses IBKR prices. These are diagnostic comparisons only. They omit commissions, actual fills, strategy sizing, model calls and broker queue position. Review all material differences and the separate portfolio reports before authorizing paper operation. Exact tick tape, depth strategies, paid Databento comparisons and automated correction of missing evidence are outside this mapping.
+
+A Pass applies to this measured mapping only. Paper execution separately requires explicit deployment settings including `PAPER_REVIEWED_MAPPING` equal to the reviewed digest, a valid account and risk checks, and an operator start. Never reuse the paper decision for production.

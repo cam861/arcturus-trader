@@ -20,7 +20,7 @@ from .broker import BrokerError
 from .qualification import baseline
 from .storage import HistoryError, Store
 
-__all__ = ["SCHEMA", "bars", "baseline", "qualify", "run", "snapshot", "symbols"]
+__all__ = ["SCHEMA", "bars", "baseline", "qualify", "report", "run", "snapshot", "symbols"]
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS feed_plans(
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS feed_incidents(
   detail text NOT NULL);
 CREATE TABLE IF NOT EXISTS feed_reviews(
   mapping text REFERENCES feed_plans, at timestamptz DEFAULT clock_timestamp(),
-  report jsonb NOT NULL, PRIMARY KEY(mapping,at));
+  report jsonb NOT NULL, summary jsonb, PRIMARY KEY(mapping,at));
+ALTER TABLE feed_reviews ADD COLUMN IF NOT EXISTS summary jsonb;
 """
 
 BENCHMARKS = {"SPY", "QQQ", "DIA", "IWM"}
@@ -52,7 +53,10 @@ MAX_ARCHIVE = 32_000_000
 
 
 def symbols() -> dict[str, str]:
-    raw = os.getenv("FEED_CONIDS", "").strip()
+    return _contracts(os.getenv("FEED_CONIDS", "").strip())
+
+
+def _contracts(raw):
     result = {}
     if raw:
         for pair in raw.split(","):
@@ -74,6 +78,7 @@ def _plan():
     multiplier = os.getenv("FEED_VOLUME_MULTIPLIER", "1")
     if multiplier not in ("1", "100"):
         raise ValueError("Set the verified IBKR volume multiplier to 1 or 100.")
+    contracts = symbols()
     return {
         "version": "ibkr-smd-7762-v1",
         "strategy": strategy.VERSION,
@@ -83,7 +88,8 @@ def _plan():
         "store": config.STORE_ID,
         "thresholds": qualification.THRESHOLDS,
         "reference": qualification.REFERENCE,
-        "contracts": symbols(),
+        "contracts": contracts,
+        "priority": list(contracts),
         "multiplier": int(multiplier),
         "units_confirmed": bool(os.getenv("FEED_VOLUME_MULTIPLIER")),
         "dates": qualification.cohort(date.fromisoformat(start)) if start else [],
@@ -158,14 +164,22 @@ def _display(conn, state, now):
     return rows
 
 
-def snapshot(conn) -> dict:
-    state = conn.execute("""
+def report(conn) -> dict:
+    """Full comparison for export. No disk reads or recomputation in web handlers."""
+    return snapshot(conn, full_report=True)["qualification"]
+
+
+def snapshot(conn, *, full_report=False) -> dict:
+    state = conn.execute(
+        """
         SELECT f.*, p.definition, c.epoch AS active_epoch, c.broker_status,c.store,
           c.heartbeat>clock_timestamp()-interval '45 seconds' AS healthy,
-          r.report,r.at AS reviewed FROM feed_state f
+          CASE WHEN %s THEN r.report ELSE r.summary END AS report,r.at AS reviewed FROM feed_state f
         JOIN feed_plans p USING(mapping) CROSS JOIN control c
-        LEFT JOIN LATERAL (SELECT report,at FROM feed_reviews WHERE mapping=f.mapping
-                          ORDER BY at DESC LIMIT 1) r ON true""").fetchone()
+        LEFT JOIN LATERAL (SELECT report,summary,at FROM feed_reviews WHERE mapping=f.mapping
+                          ORDER BY at DESC LIMIT 1) r ON true""",
+        (full_report,),
+    ).fetchone()
     if not state:
         return {
             "status": "disabled",
@@ -183,6 +197,13 @@ def snapshot(conn) -> dict:
     ):
         state.update(status="waiting", message="Feed session stale or disconnected.", quotes={})
     report = state["report"] or qualification.blank("Waiting for compatibility review.")
+    report["mapping"] = state["mapping"]
+    report["dates"] = state["definition"].get("dates", [])
+    report["reviewed_at"] = state["reviewed"].isoformat() if state["reviewed"] else None
+    if full_report:
+        report["definition"] = {
+            k: v for k, v in state["definition"].items() if k not in ("account", "store")
+        }
     if report["status"] == "Pass":
         if not (state["store"] or {}).get("ready"):
             report.update(status="Inconclusive", reason="Recording store unavailable.")
@@ -339,6 +360,7 @@ def _listen(conn, mapping, plan, state, queue):
     )
     conn.commit()
     next_check = next_subscribe = 0.0
+    last_market_data = time.monotonic()
     next_tickle = time.monotonic() + 45
     closed = []
     day = None
@@ -364,6 +386,10 @@ def _listen(conn, mapping, plan, state, queue):
                         closed.append(book.close())
                 quotes = {book.symbol: book.quote() for book in books.values()}
                 ready = sum(row["realtime"] for row in quotes.values())
+                if not window or not window[0] <= now < window[1]:
+                    last_market_data = tick
+                elif tick - last_market_data > 90 and len(pending) < len(books):
+                    raise BrokerError("No current IBKR updates. Verify data entitlements.")
                 message = f"{ready}/{len(books)} real-time contracts verified."
                 if pending:
                     message += f" {len(pending)} awaiting paced subscription."
@@ -395,6 +421,8 @@ def _listen(conn, mapping, plan, state, queue):
             if book is None:
                 continue
             minute = book.update(packet, datetime.now(UTC), window)
+            if book.at is not None:
+                last_market_data = tick
             if minute:
                 closed.append(minute)
 
@@ -530,6 +558,10 @@ def qualify(conn):
     return report
 
 
+def _summary(report):
+    return {**report, "days": report["days"][-40:], "total_symbol_days": len(report["days"])}
+
+
 def _monitor(mapping):
     while True:
         try:
@@ -546,13 +578,13 @@ def _monitor(mapping):
             ).fetchone()
             if latest and report == latest["report"]:
                 conn.execute(
-                    "UPDATE feed_reviews SET at=clock_timestamp() WHERE mapping=%s AND at=%s",
-                    (mapping, latest["at"]),
+                    "UPDATE feed_reviews SET at=clock_timestamp(), summary=%s WHERE mapping=%s AND at=%s",
+                    (Jsonb(_summary(report)), mapping, latest["at"]),
                 )
             else:
                 conn.execute(
-                    "INSERT INTO feed_reviews(mapping,report) VALUES(%s,%s)",
-                    (mapping, Jsonb(report)),
+                    "INSERT INTO feed_reviews(mapping,report,summary) VALUES(%s,%s,%s)",
+                    (mapping, Jsonb(report), Jsonb(_summary(report))),
                 )
         time.sleep(600)
 
@@ -577,7 +609,7 @@ def run():
             return
         _state(conn, mapping, 0, "waiting", "Waiting for a verified IBKR connection.")
         conn.commit()
-        queue = Queue(maxsize=32)
+        queue = Queue(maxsize=8)
         Thread(target=_recorder, args=(queue,), daemon=True).start()
         Thread(target=_monitor, args=(mapping,), daemon=True).start()
         while True:

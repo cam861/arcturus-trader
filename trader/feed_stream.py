@@ -160,6 +160,8 @@ class Book:
                 bar.complete = False
         bar.last_update = at
         # Explicit allowlist avoids retaining raw messages with session metadata.
+        if len(bar.events) >= 1024:
+            raise BrokerError("IBKR update count exceeded the recording limit.")
         bar.events.append(
             {
                 "symbol": self.symbol,
