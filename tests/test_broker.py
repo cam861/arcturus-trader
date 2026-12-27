@@ -2,6 +2,7 @@
 
 import socket
 import unittest
+from unittest.mock import patch
 
 from trader.broker import (
     BrokerError,
@@ -48,6 +49,18 @@ class GatewayPolicy(unittest.TestCase):
         for pin in ["::", "a" * 63, "g" * 64]:
             with self.assertRaises(BrokerError):
                 _Gateway("https://127.0.0.1:5000", "DU1234567", pin)
+
+    @patch("trader.broker.http.client.HTTPSConnection")
+    def test_gateway_identifies_client_on_status_and_account_reads(self, connection):
+        conn = connection.return_value
+        response = conn.getresponse.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b"{}"
+        for route in ("status", "accounts"):
+            gateway = _Gateway("https://localhost:5001", "DUR123456", None)
+            gateway.read(route)
+            headers = conn.request.call_args.kwargs["headers"]
+            self.assertTrue(headers["User-Agent"].startswith("ArcturusTrader/"))
 
     def test_transport_only_accepts_observation_routes(self):
         gateway = _Gateway(

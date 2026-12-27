@@ -2,7 +2,30 @@
 
 The worker reads one account through an authenticated [IBKR Client Portal Gateway](https://www.interactivebrokers.com/campus/ibkr-api-page/webapi-doc/). Use the Web API gateway on the Docker host. A TWS or IB Gateway socket cannot serve these HTTP requests. The adapter exposes no order submission, cancellation, account switching or session takeover.
 
-## Set up the host
+## Run the paper gateway on Docker Desktop
+
+On macOS, configure the paper vault as described in the [quick start](../README.md#quick-start-on-the-docker-host). Put the official IBKR `clientportal.gw.zip` at the repository root. Use Python 3 and Docker Desktop to prepare the gateway once.
+
+```sh
+python3 ops/setup_ibkr.py
+```
+
+The script checks the archive against the SHA-256 of the tested distribution. Review any new IBKR release and its configuration before updating the checksum. The script extracts the gateway, generates a machine-local certificate valid for 365 days and pins it in the worker configuration. Keep the ZIP, extracted directory and generated overrides private and out of Git.
+
+The script creates `compose.override.yaml`. If that file already exists, it writes `compose.local-ibkr.yaml` instead. Merge the generated services, worker environment and network into your existing override before starting. Keep any existing storage mounts. The template uses port 5001 and the private Docker subnet `172.23.0.0/28`. If the subnet conflicts, update the subnet and gateway in the override and the matching IP in `clientportal.gw/root/conf.local.yaml` together.
+
+```sh
+docker compose config --quiet
+docker compose up -d --no-deps ibkr
+openssl s_client -connect 127.0.0.1:5001 -servername localhost </dev/null 2>/dev/null |
+  openssl x509 -noout -fingerprint -sha256
+```
+
+Compare the fingerprint with the setup output, ignoring case and colons. Only proceed past the self-signed certificate warning for the verified [local gateway](https://localhost:5001/). Select **Paper Trading** and complete IBKR sign-in and MFA. Start the remaining services with `docker compose up -d --build` and select **Connect IBKR** in the paper console. Restarting the gateway can require signing in again.
+
+The gateway publishes only on loopback. Other local processes that can reach it may use your authenticated session. Keep it on a trusted machine. To end the session, log out of IBKR and run `docker compose stop ibkr`. Disconnecting the console alone stops observation.
+
+## Use an existing host gateway instead
 
 1. Install and launch Client Portal Gateway per IBKR's instructions. For a standard Unix installation, run `bin/run.sh root/conf.yaml` from the extracted directory. Keep TLS enabled. The usual port is 5000. If another process uses it, choose a free port in the gateway configuration and update both URLs below.
 2. Restrict gateway access to this computer and the trusted worker. On Linux the worker connects over the Docker bridge using the host-gateway mapping. Allow the actual worker source in the gateway IP rules and host firewall if needed. Never expose the gateway to the LAN or internet. Anyone with access to the authenticated gateway may have broader privileges than the worker.

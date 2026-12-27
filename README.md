@@ -37,7 +37,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    docker compose run --rm --no-deps bootstrap check-providers
    ```
 
-3. Use a dedicated read-only vault token for ordinary starts. Follow the [IBKR gateway guide](docs/ibkr.md) to sign in on the host and pin its certificate. Follow the [Massive storage guide](docs/history.md) to verify the external volume and generate a store UUID. Merge both sets of settings into one local `compose.override.yaml`. A missing bind source prevents Compose startup. To inspect the empty console first, omit the override.
+3. Use a dedicated read-only vault token for ordinary starts. Follow the [IBKR gateway guide](docs/ibkr.md) to prepare the paper container on Docker Desktop or configure an existing host gateway. Follow the [Massive storage guide](docs/history.md) to verify the external volume and generate a store UUID. Merge both sets of settings into one local `compose.override.yaml`. A missing bind source prevents Compose startup. To inspect the empty console first, omit the override.
 
 4. Build and start. If registering the external store for the first time, run the explicit registration command from the storage guide **between** build and startup. Never register an existing data tree.
 

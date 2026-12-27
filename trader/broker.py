@@ -117,7 +117,12 @@ class _Gateway:
                     hashlib.sha256(cert).hexdigest() == self.pin,
                     "IBKR certificate mismatch. Verify the gateway fingerprint locally.",
                 )
-            conn.request(method, path, headers={"Accept": "application/json"})
+            # IBKR can return HTTP 403 for requests without a User-Agent, even after login.
+            conn.request(
+                method,
+                path,
+                headers={"Accept": "application/json", "User-Agent": "ArcturusTrader/0.1.0"},
+            )
             with conn.getresponse() as response:
                 _require(
                     response.status not in (401, 403) and not 300 <= response.status < 400, _LOGIN
