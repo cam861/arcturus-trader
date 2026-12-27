@@ -162,10 +162,12 @@ function Requests({ jobs }: { jobs: Job[] }) {
 }
 
 export function History({
+  qualification,
   state,
   controls,
 }: {
   state: State;
+  qualification: boolean;
   controls: Controls;
 }) {
   const today = new Intl.DateTimeFormat("sv-SE", {
@@ -183,6 +185,16 @@ export function History({
           <p className="max-w-prose text-muted-foreground">
             Choose up to 366 calendar days before today in New York. Existing
             sessions are reused.
+          </p>
+          <p className="border-l-2 border-info pl-3 text-[13px] text-muted-foreground">
+            For{" "}
+            <a href="#scanner" className="text-info hover:underline">
+              feed qualification
+            </a>
+            , choose <strong className="text-foreground">1 minute</strong> and
+            clear <strong className="text-foreground">Adjust for splits</strong>
+            . Include each watchlist symbol and all completed sessions in the
+            frozen review period.
           </p>
           {!state.massive_configured && (
             <Message>
@@ -225,6 +237,7 @@ export function History({
               <select
                 className="h-10 rounded-md border border-input bg-background px-3 dark:bg-input/30"
                 name="timespan"
+                defaultValue={qualification ? "minute" : "day"}
               >
                 <option value="day">1 day</option>
                 <option value="minute">1 minute</option>
@@ -272,7 +285,7 @@ export function History({
                   name="adjusted"
                   type="checkbox"
                   className="size-4 accent-info"
-                  defaultChecked
+                  defaultChecked={!qualification}
                 />
                 Adjust for splits
               </label>

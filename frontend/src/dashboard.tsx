@@ -236,7 +236,12 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               <Reports state={state} usage={page === "usage"} />
             )}
             {page === "history" && (
-              <History state={state} controls={controls} />
+              <History
+                key={hash}
+                state={state}
+                controls={controls}
+                qualification={hash === "#history/qualification"}
+              />
             )}
             {page === "scanner" && (
               <Scanner state={state} stale={unavailable || !!stale} />

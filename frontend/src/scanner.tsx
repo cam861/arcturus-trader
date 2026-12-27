@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Radio } from "lucide-react";
+import { FileDown, Radio } from "lucide-react";
 import {
   Bar,
   CartesianGrid,
@@ -233,6 +233,25 @@ function Qualification({ feed }: { feed: Feed }) {
           </span>
         </div>
         <p className="text-muted-foreground">{q.reason}</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="max-w-prose text-[13px] text-muted-foreground">
+            Compare each recorded session with{" "}
+            <a
+              className="text-info hover:underline"
+              href="#history/qualification"
+            >
+              unadjusted 1-minute Massive bars
+            </a>
+            . Approval requires separate owner review of the mapping and
+            differences.
+          </p>
+          <Button variant="outline" asChild>
+            <a href="/api/feed/report" download="arcturus-feed-report.json">
+              <FileDown />
+              Download JSON
+            </a>
+          </Button>
+        </div>
         <div className="flex flex-wrap items-center gap-3">
           <span className="text-sm font-medium">
             {q.sessions} / {q.required} sessions
