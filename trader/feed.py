@@ -532,9 +532,9 @@ def qualify(conn):
     report["strategy"] = plan["strategy"]
     report["weighting"] = "IBKR sampled prices weighted by 7762 deltas vs Massive minute VWAP"
     if report["status"] == "Pass":
-        # Revalidate on the latest completed full session after the frozen cohort.
+        # Do not erase a failed session simply because the next day looks better.
         last = sessions[-1]
-        for day in reversed(history._sessions(max(last, today - timedelta(days=14)), today)):
+        for day in history._sessions(last, today):
             session = date.fromisoformat(day)
             if session <= last or session >= today:
                 continue
@@ -552,14 +552,24 @@ def qualify(conn):
                 for row, _, _ in drift
             ):
                 report.update(
-                    status="Inconclusive", reason="Review latest session for drift or missing data."
+                    status="Inconclusive", reason=f"Review {day} for drift or missing data."
                 )
-            break
+                break
     return report
 
 
 def _summary(report):
-    return {**report, "days": report["days"][-40:], "total_symbol_days": len(report["days"])}
+    # Full raw gap lists and paired observations are available from report().
+    summary = {k: v for k, v in report.items() if k not in ("days", "monitor")}
+    small = [
+        {
+            k: v
+            for k, v in day.items()
+            if k not in ("missing_minutes", "common_fills", "observed_fills")
+        }
+        for day in report["days"][-40:]
+    ]
+    return {**summary, "days": small, "total_symbol_days": len(report["days"])}
 
 
 def _monitor(mapping):

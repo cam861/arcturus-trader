@@ -194,22 +194,27 @@ def compare(symbol: str, session: date, live: list, ref: list, revision: str):
     """Return signed errors alongside per-symbol diagnostics. Do not fill missing minutes."""
     opened, _ = window(session)
     observed = {row["at"]: row for row in live if row["complete"]}
-    matched = [(observed[r["at"]], r) for r in ref if r["at"] in observed]
+    matched = 0
     close, vwap = [], []
     lv = rv = ln = rn = Decimal(0)
     valid = True
-    for actual, expected in matched:
-        if expected["close"] <= 0:
+    for expected in ref:
+        if expected["close"] <= 0 or not expected.get("vwap") or expected["vwap"] <= 0:
             valid = False
             continue
+        # A live gap must not silently remove that minute from the reference VWAP.
+        rv += expected["volume"]
+        rn += expected["volume"] * expected["vwap"]
+        actual = observed.get(expected["at"])
+        if not actual:
+            continue
+        matched += 1
         close.append(_delta(actual["close"], expected["close"]))
-        if any(r.get("vwap") is None or r["vwap"] <= 0 for r in (actual, expected)):
+        if not actual.get("vwap") or actual["vwap"] <= 0:
             valid = False
             continue
         lv += actual["volume"]
-        rv += expected["volume"]
         ln += actual["volume"] * actual["vwap"]
-        rn += expected["volume"] * expected["vwap"]
         if lv > 0 and rn > 0:
             vwap.append(_delta(ln / lv, rn / rv))
         else:
@@ -222,10 +227,13 @@ def compare(symbol: str, session: date, live: list, ref: list, revision: str):
         "date": session.isoformat(),
         "revision": revision,
         "expected": len(ref),
-        "observed": len(matched),
+        "observed": matched,
         "signals": len(left | right),
         "matched": len(left & right),
         "divergent": sorted(left ^ right),
+        "live_signals": sorted(left),
+        "reference_signals": sorted(right),
+        "missing_minutes": [r["at"].isoformat() for r in ref if r["at"] not in observed],
         "close_bps": _p95([abs(v) for v in close]),
         "vwap_bps": _p95([abs(v) for v in vwap]),
         "volume_pct": float(volume) if volume is not None else None,

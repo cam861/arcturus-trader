@@ -8,7 +8,7 @@ from trader.feed_stream import _number, _recent, realtime, stream, subscribe
 
 def test_entitlement_and_quote_age_guard():
     assert realtime("RpB")
-    for code in ["D", "Z", "Y", "N", "i", "Ri", "", None]:
+    for code in ["D", "Z", "Y", "N", "i", "Ri", "RD", "RZ", "Runknown", "", None]:
         assert not realtime(code)
     now = datetime.now(UTC)
     assert _recent(now, now)
@@ -18,7 +18,7 @@ def test_entitlement_and_quote_age_guard():
 
 
 def test_no_estimation_from_abbreviations_or_closing_prices():
-    for value in ["C23", "1.28K", "1.0M", "NaN", "Infinity", None]:
+    for value in ["C23", "1.28K", "1.0M", "1,,2", "NaN", "Infinity", None]:
         assert _number(value) is None
     assert _number("1,230") == 1230
 
@@ -73,17 +73,21 @@ def test_local_wss_verifies_actual_peer_before_upgrade():
         context.load_cert_chain(cert, key)
         fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
         upgrades = []
-        with serve(
-            lambda ws: upgrades.append(ws.request.path), "127.0.0.1", 0, ssl=context
-        ) as server:
+
+        def track_peer(ws):
+            upgrades.append(ws.request.path)
+            ws.recv(timeout=2)
+
+        with serve(track_peer, "127.0.0.1", 0, ssl=context) as server:
             thread = Thread(target=server.serve_forever, daemon=True)
             thread.start()
             url = f"https://127.0.0.1:{server.socket.getsockname()[1]}/v1/api"
             try:
-                with pytest.raises(ssl.SSLError):
-                    stream(url, "0" * 64)
                 with stream(url, fingerprint) as active:
                     assert active.request.path == "/v1/api/ws"
+                    active.send("tic")
+                with pytest.raises(ssl.SSLError):
+                    stream(url, "0" * 64)
                 assert upgrades == ["/v1/api/ws"]
             finally:
                 server.shutdown()

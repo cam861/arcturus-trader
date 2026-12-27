@@ -55,12 +55,17 @@ def subscribe(conid):
 
 def realtime(code):
     # The first character identifies real-time, delayed, frozen or no subscription.
-    return isinstance(code, str) and code.startswith("R") and "i" not in code
+    return isinstance(code, str) and bool(re.fullmatch(r"R[PBpvd]*", code))
 
 
 def _number(value):
     try:
-        number = Decimal(str(value).replace(",", ""))
+        text = str(value)
+        if len(text) > 64 or not re.fullmatch(
+            r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?", text
+        ):
+            return None
+        number = Decimal(text.replace(",", ""))
     except InvalidOperation:
         return None
     # Never treat "C" (previous close), abbreviated volume or a sentinel as current.
@@ -85,6 +90,7 @@ class Book:
         self.verified = False
         self.code = None
         self.at = None
+        self.watermark = None
         self.volume = None
         self.prices = {}
         self.current = None
@@ -118,7 +124,8 @@ class Book:
             self.verified
             and realtime(self.code)
             and _recent(now, at)
-            and (self.at is None or self.at <= at)
+            and (self.watermark is None or self.watermark <= at)
+            and at <= now
         )
         previous = self.at
         self.at = at if usable else None
@@ -128,6 +135,7 @@ class Book:
             if self.current:
                 self.current.complete = False
             return None
+        self.watermark = at
         for field in ("31", "84", "86"):
             if field in packet:
                 price = _number(packet[field])
