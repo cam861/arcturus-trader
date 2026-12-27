@@ -26,12 +26,12 @@ def test_smallest_budget_and_whole_shares():
             assert result["quantity"] > 0
             assert D(result["gross_aud"]) == result["quantity"] * price * fx <= 2000
     for used in (
-        dict(count=3),
-        dict(gross=4999),
-        dict(sector=2000),
-        dict(risk=50),
-        dict(week_loss=149),
-        dict(day_loss=47),
+        {"count": 3},
+        {"gross": 4999},
+        {"sector": 2000},
+        {"risk": 50},
+        {"week_loss": 149},
+        {"day_loss": 47},
     ):
         with pytest.raises(PaperError):
             size(Capacity(5000, 5000, 5000, 5000, **used), D(10), D(9), D("1.5"))

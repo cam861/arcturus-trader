@@ -605,6 +605,13 @@ def _review(conn, current, order, synced):
             problem = "Protective order unavailable. Cancelling entry."
     if not complete:
         problem = problem or "Execution quantities or commissions unresolved."
+    for kind in ("cancel_entry", "cancel_stop"):
+        if (
+            kind in actions
+            and synced - actions[kind]["at"] > timedelta(seconds=20)
+            and not _terminal(legs[kind.removeprefix("cancel_")]["status"])
+        ):
+            problem = "Cancellation still unconfirmed. Inspect IBKR immediately."
     if problem:
         stop(conn, problem)
         if problem != order["problem"]:
@@ -683,29 +690,35 @@ def reconcile(conn, current):
             stop(conn, str(error))
 
 
-def _plan(order):
-    """Resolve Buys, then active stops, then sell only the confirmed residual quantity."""
-    if order["status"] == "reserved":
-        return "entry"
-    if order["status"] == "dispatching":
+def _followup(status, parent_status, stop_status, held, *, halted, flattening, exit_seen):
+    """Order policy on verified facts. Missing reports can never authorise a Sell."""
+    if status == "dispatching" or not parent_status or exit_seen:
         return None
-    legs = order["legs"]
-    if "entry" not in legs or "exit" in legs:
+    if not _terminal(parent_status):
+        return "cancel_entry" if halted or flattening or status == "gap" else None
+    if status == "unresolved" or not stop_status:
         return None
-    if not _terminal(legs["entry"]["status"]):
-        return (
-            "cancel_entry" if order["stopped"] or order["flattening"] or order["problem"] else None
-        )
-    if order["status"] == "unresolved":
-        return None
-    if not order["held"] or order["flattening"] or order["status"] in ("gap", "exiting"):
-        if "stop" not in legs:
-            return None
-        if not _terminal(legs["stop"]["status"]):
+    if not held or flattening or status in ("gap", "exiting"):
+        if not _terminal(stop_status):
             return "cancel_stop"
-        if order["held"]:
+        if held > 0:
             return "exit"
     return None
+
+
+def _plan(order):
+    if order["status"] == "reserved":
+        return "entry" if not order["stopped"] and not order["flattening"] else None
+    legs = order["legs"]
+    return _followup(
+        order["status"],
+        legs.get("entry", {}).get("status"),
+        legs.get("stop", {}).get("status"),
+        order["held"],
+        halted=bool(order["stopped"] or order["problem"]),
+        flattening=order["flattening"],
+        exit_seen="exit" in legs,
+    )
 
 
 def _fence(conn, current, account):
@@ -887,6 +900,25 @@ def tick(guard, account):
             and (current["epoch"] != run["epoch"] or not (current["store"] or {}).get("ready"))
         ):
             stop(guard, "Worker epoch or storage changed.")
+        if run and not run["stopped"]:
+            from . import engine
+
+            # Revoke pending exposure on lost data qualification. Exit management
+            # never depends on AI availability, feed freshness or entry permissions.
+            state = guard.execute("""SELECT f.mapping,f.status,f.updated,r.report->>'status' AS review,r.at
+                FROM feed_state f LEFT JOIN LATERAL (SELECT report,at FROM feed_reviews
+                    WHERE mapping=f.mapping ORDER BY at DESC LIMIT 1) r ON true""").fetchone()
+            now = datetime.now(UTC)
+            if (
+                not state
+                or state["mapping"] != run["mapping"]
+                or state["review"] != "Pass"
+                or state["status"] != "streaming"
+                or state["at"] < now - timedelta(minutes=30)
+                or state["updated"] < now - timedelta(seconds=10)
+                or engine.REVIEWED != run["mapping"]
+            ):
+                stop(guard, "Market data or reviewed mapping expired.")
         for order in sorted(_active(guard), key=lambda r: r["status"] == "reserved"):
             kind = _plan(order)
             if (
