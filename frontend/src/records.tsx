@@ -1,3 +1,4 @@
+import { flushSync } from "react-dom";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   ChevronLeft,
@@ -84,6 +85,25 @@ export function Records<T>({
     getSortedRowModel: getSortedRowModel(),
     autoResetPageIndex: false,
   });
+  const [printing, setPrinting] = useState(false);
+  useEffect(() => {
+    // Native print preview captures the DOM synchronously after beforeprint.
+    function showFiltered() {
+      flushSync(() => setPrinting(true));
+    }
+    function restore() {
+      setPrinting(false);
+    }
+    window.addEventListener("beforeprint", showFiltered);
+    window.addEventListener("afterprint", restore);
+    return () => {
+      window.removeEventListener("beforeprint", showFiltered);
+      window.removeEventListener("afterprint", restore);
+    };
+  }, []);
+  const displayed = printing
+    ? table.getPrePaginationRowModel().rows
+    : table.getRowModel().rows;
   const page = table.getState().pagination.pageIndex;
   const pageCount = table.getPageCount();
   useEffect(() => {
@@ -94,6 +114,7 @@ export function Records<T>({
     <Card className="min-w-0 gap-0 overflow-hidden py-0 shadow-none">
       <div className="flex min-h-15 flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5">
         <h2>{title}</h2>
+        {printing && query && <p>Filtered by {query}</p>}
         {rows.length > 0 && (
           <div className="flex items-center gap-2">
             <div className="relative">
@@ -143,7 +164,7 @@ export function Records<T>({
         <p className="border-t px-5 py-6 text-muted-foreground">{empty}</p>
       ) : (
         <div className="relative min-w-0 overflow-x-auto">
-          <table className="w-full text-left text-[13px] whitespace-nowrap">
+          <table className="w-full text-left text-[13px] whitespace-nowrap print:table-fixed print:text-[8pt] print:whitespace-normal print:wrap-anywhere">
             <caption className="sr-only">{title}</caption>
             <thead className="bg-muted/55 text-xs text-muted-foreground">
               {table.getHeaderGroups().map((group) => (
@@ -188,7 +209,7 @@ export function Records<T>({
               ))}
             </thead>
             <tbody>
-              {table.getRowModel().rows.map((row) => (
+              {displayed.map((row) => (
                 <tr
                   key={row.id}
                   className="border-b last:border-b-0 hover:bg-muted/40"
@@ -234,7 +255,7 @@ export function Records<T>({
           )}
         </div>
       )}
-      {(pageCount > 1 || page > 0) && (
+      {!printing && (pageCount > 1 || page > 0) && (
         <div className="flex items-center justify-end gap-2 border-t px-3 py-2 text-xs">
           Page {page + 1} of {Math.max(1, pageCount)}
           <Button

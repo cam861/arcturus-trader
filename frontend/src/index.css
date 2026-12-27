@@ -112,11 +112,42 @@
   }
   [data-slot="sidebar"],
   main > header,
-  button,
+  button:not(th button),
   [type="search"] {
     display: none !important;
   }
+  @page {
+    size: landscape;
+    margin: 12mm;
+  }
+  body,
+  [data-slot="sidebar-wrapper"],
+  [data-slot="sidebar-inset"],
+  [data-slot="card"],
+  [data-slot="sidebar-inset"] > div {
+    display: block;
+    overflow: visible;
+  }
   [data-slot="card"] {
+    margin: 1rem 0;
+  }
+  tr,
+  [data-slot="chart"] {
     break-inside: avoid;
+  }
+  tr > :last-child,
+  th svg,
+  [data-slot="card"] :has(> [type="search"]) {
+    display: none !important;
+  }
+  th,
+  td {
+    padding: 3pt !important;
+    min-width: 0 !important;
+  }
+  th button {
+    height: auto !important;
+    font-size: 8pt;
+    text-align: left;
   }
 }

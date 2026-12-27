@@ -3,6 +3,8 @@ import {
   BookOpen,
   Radar,
   Workflow,
+  FileChartColumn,
+  Cpu,
   ChartNoAxesCombined,
   Database,
   LayoutDashboard,
@@ -34,6 +36,7 @@ import { cn } from "@/utils";
 
 import { engine } from "@/run";
 import { Decisions } from "@/decisions";
+const Reports = lazy(() => import("@/reports"));
 const Scanner = lazy(() => import("@/scanner"));
 const pages = {
   overview: { title: "Overview", icon: LayoutDashboard },
@@ -42,6 +45,8 @@ const pages = {
   accounts: { title: "Accounts", icon: WalletCards },
   portfolio: { title: "Orders & positions", icon: ChartNoAxesCombined },
   history: { title: "Market data", icon: Database },
+  reports: { title: "Reports", icon: FileChartColumn },
+  usage: { title: "AI usage", icon: Cpu },
   journal: { title: "Journal", icon: BookOpen },
 };
 type Page = keyof typeof pages;
@@ -207,6 +212,9 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
             </Message>
           )}
           <Suspense fallback={<p role="status">Loading…</p>}>
+            {(page === "reports" || page === "usage") && (
+              <Reports state={state} usage={page === "usage"} />
+            )}
             {page === "scanner" && <Scanner state={state} />}
           </Suspense>
           {page === "overview" && (
