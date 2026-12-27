@@ -128,7 +128,8 @@ def reserve(candidate, portfolio, request):
     ) / D(1000000)
     with db.connect() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(8110)")
-        if not available(usage(conn), maximum):
+        summary = usage(conn)
+        if not available(summary, maximum):
             return None
         attempt = uuid4()
         inserted = conn.execute(
@@ -146,7 +147,15 @@ def reserve(candidate, portfolio, request):
                 maximum,
             ),
         )
-        return attempt if inserted.rowcount else None
+        if not inserted.rowcount:
+            return None
+        for period, cap in (("today", DAILY), ("month", MONTHLY)):
+            spent = D(summary[period])
+            if spent < cap * D("0.8") <= spent + maximum:
+                db.audit(
+                    conn, "spend.warning", f"AI reservations reached 80% of the {period} limit."
+                )
+        return attempt
 
 
 def review(candidate, portfolio, evidence):

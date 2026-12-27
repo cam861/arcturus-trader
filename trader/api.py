@@ -290,7 +290,9 @@ def command(request, action, body):
 
         else:
             disconnect = action == "disconnect"
-            if not paper.can_disconnect(conn):
+            if not paper.can_disconnect(conn) or (
+                action == "reconcile" and current["broker_status"] == "connected"
+            ):
                 if action != "reconcile":
                     raise HTTPException(
                         409, "Stop and resolve strategy exposure before disconnecting or switching."
@@ -330,6 +332,16 @@ def start_paper(request: Request, body: Start):
 @app.post("/api/flatten")
 def flatten_paper(request: Request, body: Flatten):
     return command(request, "flatten", body)
+
+
+@app.get("/api/feed/report")
+def feed_report(request: Request):
+    with db.connect() as conn:
+        authorize(conn, request)
+        return JSONResponse(
+            jsonable_encoder(feed.report(conn)),
+            headers={"Content-Disposition": 'attachment; filename="arcturus-feed.json"'},
+        )
 
 
 @app.get("/api/chart/{symbol}")

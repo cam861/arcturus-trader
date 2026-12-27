@@ -73,7 +73,8 @@ def ready(conn, mapping):
     ):
         reasons.append("Shared storage needs verification")
     if (
-        not mapping
+        market["status"] != "streaming"
+        or not mapping
         or mapping != market.get("mapping")
         or market["qualification"]["status"] != "Pass"
     ):
@@ -112,6 +113,20 @@ def state(conn, current):
         "scanner": scanner,
         "decisions": decisions,
     }
+
+
+def post_decision_quote(candidate, after):
+    # The analyst may have consumed most of the signal window. Wait without
+    # holding a control lock and require an actual subsequent quote.
+    until = min(after + timedelta(seconds=2), datetime.fromisoformat(candidate["expires_at"]))
+    with db.connect() as conn:
+        conn.autocommit = True
+        while datetime.now(UTC) < until:
+            latest = quote(conn, candidate["symbol"])
+            if latest and datetime.fromisoformat(latest["quoted_at"]) > after:
+                return latest
+            time.sleep(0.1)
+    return None
 
 
 def evaluate(signal):
@@ -207,6 +222,9 @@ def decide(signal):
         )
     else:
         node("Analyst", "skipped", "Mechanical book or earlier rejection")
+    next_quote = None
+    if portfolio == "C" and not reason and candidate["run_id"]:
+        next_quote = post_decision_quote(candidate, datetime.now(UTC))
     with db.connect() as conn:
         current = db.control(conn, lock=True)
         if conn.execute("SELECT 1 FROM decisions WHERE id=%s", (candidate["id"],)).fetchone():
@@ -229,10 +247,11 @@ def decide(signal):
                 node("Virtual risk", "blocked", reason)
         if portfolio == "C" and simulated and candidate["run_id"]:
             try:
-                latest = quote(conn, candidate["symbol"])
+                latest = next_quote
+                if not latest:
+                    raise risk.PaperError("No executable quote after the analyst decision")
                 if (
-                    not latest
-                    or latest["conid"] != candidate["conid"]
+                    latest["conid"] != candidate["conid"]
                     or D(latest["ask"]) > D(candidate["ask"])
                     or D(latest["bid"]) <= D(candidate["stop"])
                 ):
@@ -345,6 +364,14 @@ def scan(conn, market, current, day, window):
         elif now >= closing - timedelta(minutes=30):
             reason = "Entry window closed"
         event = strategy.breakout(sample)
+        # Wait for a usable quote on the new bar before consuming the one
+        # opportunity per book. Still journal an expiry if none arrives.
+        if (
+            event
+            and (not q or datetime.fromisoformat(q["quoted_at"]) < end)
+            and now < end + timedelta(seconds=45)
+        ):
+            event = False
         if event and not (end <= now < end + timedelta(seconds=45)):
             reason = "Signal expired"
         proposal = {
@@ -439,32 +466,38 @@ def run():
                 ):
                     conn.execute("UPDATE control SET scanner='[]',scan_at=now()")
                     continue
+                settings = Jsonb(
+                    {
+                        "sectors": os.getenv("SECTORS", ""),
+                        "benchmark": BENCHMARK,
+                        "rates": analyst.RATES,
+                        "prompt": analyst.PROMPT,
+                        "ai": analyst.usage(conn)["configured"],
+                        "caps": [str(analyst.DAILY), str(analyst.MONTHLY)],
+                    }
+                )
+                cohort = (market["mapping"], strategy.VERSION, analyst.MODEL, settings)
                 conn.execute(
                     """INSERT INTO experiment_days(session,mapping,strategy,model,settings)
                     VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                    (
-                        day,
-                        market["mapping"],
-                        strategy.VERSION,
-                        analyst.MODEL,
-                        Jsonb(
-                            {
-                                "sectors": os.getenv("SECTORS", ""),
-                                "benchmark": BENCHMARK,
-                                "rates": analyst.RATES,
-                                "prompt": analyst.PROMPT,
-                                "ai": analyst.usage(conn)["configured"],
-                            }
-                        ),
-                    ),
+                    (day, *cohort),
                 )
+                frozen = conn.execute(
+                    """SELECT (mapping,strategy,model,settings) IS NOT DISTINCT FROM
+                    (%s,%s,%s,%s) AS matches FROM experiment_days WHERE session=%s""",
+                    (*cohort, day),
+                ).fetchone()["matches"]
                 conn.execute(
                     """UPDATE experiment_days SET last_seen=now(),
-                    interrupted=interrupted OR mapping<>%s OR %s OR
+                    interrupted=interrupted OR %s OR
                       coalesce(now()-last_seen>interval '60 seconds',false)
                     WHERE session=%s""",
-                    (market["mapping"], market["status"] != "streaming", day),
+                    (not frozen or market["status"] != "streaming", day),
                 )
+                if not frozen:
+                    conn.execute("UPDATE control SET scanner='[]',scan_at=NULL")
+                    paper.stop(conn, "Experiment settings changed during the session.")
+                    continue
                 batch = scan(conn, market, current, day, window)
             for item in batch:
                 if item["portfolio"] in ("A", "B"):
