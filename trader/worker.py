@@ -1,12 +1,13 @@
 """Independent broker and disk loops. Neither holds a transaction during provider I/O."""
 
+import hashlib
 import time
 from datetime import date
 from threading import Thread
 
 from psycopg.types.json import Jsonb
 
-from . import broker, config, db, history
+from . import alerts, analyst, broker, config, db, engine, feed, history, paper, strategy
 from .telemetry import operation
 
 
@@ -27,19 +28,70 @@ def observe(account, epoch):
             return
         if error:
             conn.execute(
-                "UPDATE control SET broker_status='error', broker_error=%s, broker=NULL", (error,)
+                "UPDATE control SET broker_status='error', broker_error=%s, broker=NULL,fx=NULL",
+                (error,),
             )
+            paper.stop(conn, "Broker state unavailable. Inspect IBKR.")
             db.audit(conn, "broker.error", error)
         else:
-            conn.execute("INSERT INTO observations(snapshot) VALUES(%s)", (Jsonb(result),))
             conn.execute(
-                "UPDATE control SET broker_status='connected', broker_error=NULL, broker=%s",
-                (Jsonb(result),),
+                "INSERT INTO observations(snapshot,account_digest) VALUES(%s,%s)",
+                (Jsonb(result), state["account_digest"]),
             )
+            conn.execute(
+                "UPDATE control SET broker_status='connected', broker_error=NULL, broker=%s,fx=%s",
+                (Jsonb(result), strategy.fx_rate(result)),
+            )
+            paper.reconcile(conn, db.control(conn))
             if state["broker_status"] != "connected":
                 db.audit(
                     conn, "broker.connected", "Allowlisted IBKR account verified and reconciled."
                 )
+
+
+def monitor(account):
+    last = 0
+    while True:
+        time.sleep(0.5)
+        with db.connect() as conn:
+            state = db.control(conn)
+            idle = paper.can_disconnect(conn)
+        status = state["broker_status"]
+        if status in ("connected", "connecting") or (status == "error" and not idle):
+            period = 20 if status == "error" or (idle and status == "connected") else 6
+            if time.monotonic() - last >= period:
+                last = time.monotonic()
+                observe(account, state["epoch"])
+
+
+def supervised(target, *args):
+    while True:
+        try:
+            target(*args)
+            return
+        except Exception as exc:  # noqa: BLE001 - Never log raw provider data.
+            with db.connect() as conn:
+                db.control(conn, lock=True)
+                paper.stop(conn, "Subsystem unavailable. Inspect the journal.")
+                db.audit(
+                    conn,
+                    "engine.error",
+                    f"{target.__module__}.{target.__name__} interrupted ({type(exc).__name__}). Restarting.",
+                )
+            time.sleep(10)
+
+
+def store_loop():
+    while True:
+        store = history.status(config.ROOT, config.STORE_ID)
+        with db.connect() as conn:
+            state = db.control(conn, lock=True)
+            if not store["ready"]:
+                paper.stop(conn, "Shared store unavailable.")
+                if (state["store"] or {}).get("ready"):
+                    db.audit(conn, "storage.unavailable", store["message"])
+            conn.execute("UPDATE control SET store=%s,store_checked=now()", (Jsonb(store),))
+        time.sleep(15)
 
 
 def broker_loop():
@@ -49,40 +101,54 @@ def broker_loop():
     with db.connect() as guard:
         if not guard.execute("SELECT pg_try_advisory_lock(8101) AS owned").fetchone()["owned"]:
             raise RuntimeError("An observation worker is already running")
+        db.control(guard, lock=True)
+        paper.stop(guard, "Worker restarted. Reconcile before starting.")
+        idle = paper.can_disconnect(guard)
         guard.execute(
-            """UPDATE control SET account=%s, broker_status='disconnected',
-            broker=NULL, broker_error=NULL, epoch=epoch+1, version=version+1,
-            massive_configured=%s, store=NULL, heartbeat=now()""",
-            (masked, bool(key)),
+            """UPDATE control SET account=%s,account_digest=%s,broker_status=%s,
+            broker=NULL,fx=NULL,broker_error=NULL,epoch=epoch+1,version=version+1,
+            massive_configured=%s,store=NULL,heartbeat=now(),analyst_key=%s,scan_at=NULL,scanner='[]'""",
+            (
+                masked,
+                hashlib.sha256(account.encode()).hexdigest() if account else None,
+                "disconnected" if idle else "connecting",
+                bool(key),
+                analyst.ENABLED and bool(config.secret("openai_key")),
+            ),
         )
         guard.execute("UPDATE jobs SET status='queued' WHERE status='running'")
-        db.audit(guard, "worker.ready", "Observation only. Entries inhibited. Connect explicitly.")
+        db.audit(guard, "worker.ready", "Entries inhibited. Connect or reconcile before Start.")
         guard.commit()
-        thread = Thread(target=history_loop, args=(key,), daemon=True)
-        thread.start()
-        next_read = 0.0
-        while thread.is_alive():
-            state = guard.execute("""UPDATE control SET heartbeat=now()
-                                     RETURNING broker_status,epoch""").fetchone()
-            guard.commit()
-            if (
-                state["broker_status"] in ("connecting", "connected")
-                and time.monotonic() >= next_read
-            ):
-                observe(account, state["epoch"])
-                next_read = time.monotonic() + 20
-            time.sleep(2)
-        raise RuntimeError("Download worker stopped")
+        for target, args in [
+            (monitor, (account,)),
+            (store_loop, ()),
+            (history_loop, (key,)),
+            (feed.run, ()),
+            (engine.run, ()),
+            (engine.simulate, ()),
+            (alerts.run, ()),
+        ]:
+            Thread(
+                target=supervised, args=(target, *args), daemon=True, name=target.__name__
+            ).start()
+        heartbeat = 0
+        while True:
+            if time.monotonic() >= heartbeat:
+                with guard.transaction():
+                    guard.execute("UPDATE control SET heartbeat=now()")
+                    state = db.control(guard)
+                    if (
+                        state["store_checked"]
+                        and (state["heartbeat"] - state["store_checked"]).total_seconds() > 65
+                    ):
+                        paper.stop(guard, "Storage health check overdue.")
+                heartbeat = time.monotonic() + 2
+            paper.tick(guard, account)
+            time.sleep(0.5)
 
 
 def history_loop(key):
-    refresh_at = 0.0
     while True:
-        if time.monotonic() >= refresh_at:
-            store = history.status(config.ROOT, config.STORE_ID)
-            with db.connect() as conn:
-                conn.execute("UPDATE control SET store=%s", (Jsonb(store),))
-            refresh_at = time.monotonic() + 30
         with db.connect() as conn:
             job = conn.execute("""UPDATE jobs SET status='running' WHERE id=(
                 SELECT id FROM jobs WHERE status='queued' ORDER BY created_at LIMIT 1 FOR UPDATE
@@ -112,4 +178,3 @@ def history_loop(key):
                 "history." + status,
                 f"{request['symbol']} · {error or str(result['rows']) + ' bars'}",
             )
-        refresh_at = 0

@@ -71,9 +71,20 @@ def connect():
 
 
 def migrate():
+    from . import alerts, analyst, books, engine, feed, paper
+
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(8100)")
-        db.execute(SCHEMA)
+        for schema in (
+            SCHEMA,
+            engine.SCHEMA,
+            feed.SCHEMA,
+            analyst.SCHEMA,
+            books.SCHEMA,
+            paper.SCHEMA,
+            alerts.SCHEMA,
+        ):
+            db.execute(schema)
         db.execute(
             "INSERT INTO control(profile) VALUES(%s) ON CONFLICT DO NOTHING", (config.PROFILE,)
         )
