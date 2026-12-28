@@ -11,7 +11,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
    cp -n compose.research.yaml compose.local-research.yaml
    ```
 
-3. Verify each contract and sector, the benchmark and your streaming and retention entitlements. The three included contracts demonstrate a small watchlist. Adjust it before freezing the evaluation. Leave the AI, alert and order switches disabled. For an initial connectivity check, leave the date and volume units unset.
+3. Verify each contract and sector, the benchmark and your streaming and retention entitlements. The three example contracts seed an empty watchlist only. Once initialized, use [Scanner](feed.md#manage-the-watchlist) to add, archive or restore symbols before freezing the evaluation. Leave the AI, alert and order switches disabled. For an initial connectivity check, leave the date and volume units unset.
 4. Use these two files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add another file for paid reviews. The following shell function keeps the existing local gateway configuration.
 
    ```sh

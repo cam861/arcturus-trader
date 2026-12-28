@@ -22,7 +22,7 @@ class MonitorTest(TestCase):
 
         clock.sleep.side_effect = step
         self.db.control.side_effect = [
-            dict(epoch=epoch, broker_status=status, refresh_requested=False)
+            {"epoch": epoch, "broker_status": status, "refresh_requested": False}
             for epoch, status, steps in [
                 (1, "reconnecting", 200),
                 (2, "disconnected", 100),

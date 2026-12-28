@@ -28,9 +28,8 @@ class OrderTest(IsolatedAsyncioTestCase):
         return paper_wire.send(self.session, self.session.account, 1, self.order, kind)
 
     async def test_read_only_live_and_interrupted_sessions_never_write(self):
-        with patch.dict(os.environ, PAPER_EXECUTION="disabled"):
-            with self.assertRaises(PaperError):
-                await self.send("entry")
+        with patch.dict(os.environ, PAPER_EXECUTION="disabled"), self.assertRaises(PaperError):
+            await self.send("entry")
         with patch.dict(os.environ, PAPER_EXECUTION="enabled"):
             with patch.object(config, "PROFILE", "live"), self.assertRaises(PaperError):
                 await self.send("entry")

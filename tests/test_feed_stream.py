@@ -10,7 +10,7 @@ class FeedTest(TestCase):
     def setUp(self):
         self.book = Book("SPY", "1", 1)
         self.now = datetime.now(UTC).replace(second=0, microsecond=0)
-        self.tick = dict(symbol="SPY", conid="1", at=self.now, mode=1)
+        self.tick = {"symbol": "SPY", "conid": "1", "at": self.now, "mode": 1}
         self.window = (self.now, self.now + timedelta(hours=1))
 
     def test_sampled_volume_and_sparse_quote(self):

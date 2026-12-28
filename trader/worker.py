@@ -20,6 +20,7 @@ from . import (
     paper,
     reader,
     strategy,
+    watchlist,
 )
 from .telemetry import operation
 
@@ -50,7 +51,7 @@ def observe(account, epoch):
     except broker.BrokerError as exc:
         offline(epoch, str(exc))
         return False
-    except Exception:  # Redact provider diagnostics at the worker boundary.
+    except Exception:  # noqa: BLE001 - redact provider diagnostics at the worker boundary.
         offline(epoch, broker.UNAVAILABLE)
         return False
 
@@ -166,6 +167,7 @@ def broker_loop():
             (history_loop, (key,)),
             (library.ticker_loop, (key,)),
             (feed.run, ()),
+            (watchlist.resolve_pending, ()),
             (engine.run, ()),
             (engine.simulate, ()),
             (alerts.run, ()),

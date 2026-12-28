@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 from queue import Full, Queue
 from threading import Event, Thread
 
-from ib_async import IB, Stock
+from ib_async import IB, RequestError, Stock
 
 from . import config
 from .accounts import redact_accounts, valid_account
@@ -22,6 +22,10 @@ for namespace in ("ib_async", "eventkit"):
 
 class BrokerError(Exception):
     """Safe operator feedback."""
+
+
+class InvalidContract(BrokerError):
+    """No unique contract for the requested symbol and optional ID."""
 
 
 class Mismatch(BrokerError):
@@ -166,6 +170,7 @@ class Session:
         self.updated = {}
         self.downloaded_at = 0
         self.tickers = {}
+        self.subscriptions = {}
         self.packets = Queue(maxsize=8192)
         self.changed = Event()
 
@@ -188,14 +193,34 @@ class Session:
             if code == 1101:
                 self.download = True
                 self.updated.clear()
-                # ib_async reuses Ticker objects by contract. Retire old
-                # request IDs and listeners before reissuing lost subscriptions.
-                for ticker in self.tickers.values():
-                    wrapper = self.ib.wrapper
-                    old_id = wrapper.endTicker(ticker, "mktData")
-                    wrapper.reqId2Ticker.pop(old_id, None)
-                    ticker.updateEvent.clear()
-                self.tickers.clear()
+                for conid in list(self.tickers):
+                    self._retire(conid, cancel=False)
+
+    def _retire(self, conid, *, cancel):
+        ticker = self.tickers[conid]
+        wrapper = self.ib.wrapper
+        # ib_async keeps both the old request ID and a reusable ticker after cancellation.
+        if cancel:
+            old_id = wrapper.ticker2ReqId["mktData"].get(ticker)
+            if not self.ib.cancelMktData(ticker.contract):
+                raise BrokerError("Could not cancel the IBKR subscription.")
+        else:
+            old_id = wrapper.endTicker(ticker, "mktData")
+        wrapper.reqId2Ticker.pop(old_id, None)
+        wrapper.tickers.pop(hash(ticker.contract), None)
+        ticker.updateEvent.clear()
+        del self.tickers[conid]
+        self.subscriptions.pop(conid, None)
+
+    async def retain(self, contracts):
+        """Reconcile even subscriptions retained across a TWS 1102 recovery."""
+        self.verify()
+        if not self.ready:
+            raise BrokerError(UNAVAILABLE)
+        for conid, ticker in list(self.tickers.items()):
+            if contracts.get(ticker.contract.symbol) != conid:
+                self._retire(conid, cancel=True)
+        return set(self.tickers)
 
     def verify(self):
         if not self.ib.isConnected() or self.down_since is not None:
@@ -253,31 +278,55 @@ class Session:
         self.ready = True
         return snapshot
 
-    async def subscribe(self, symbol, conid):
+    async def resolve(self, symbol, conid=None):
         self.verify()
         if not self.ready:
             raise BrokerError(UNAVAILABLE)
-        if conid in self.tickers:
-            return
-        stock = Stock(symbol, "SMART", "USD", conId=int(conid))
-        details = await self.ib.reqContractDetailsAsync(stock)
+        revision = self.revision
+        stock = Stock(symbol, "SMART", "USD", conId=int(conid or 0))
+        try:
+            details = await self.ib.reqContractDetailsAsync(stock)
+        except RequestError as exc:
+            if exc.code != 200:
+                raise
+            details = []
+        self.verify()
+        if not self.ready or self.revision != revision:
+            raise BrokerError(UNAVAILABLE)
         if len(details) != 1:
-            raise BrokerError("Check the IBKR contract mapping.")
+            raise InvalidContract("Check the IBKR contract mapping.")
         c = details[0].contract
-        if (c.symbol, c.conId, c.secType, c.currency) != (symbol, int(conid), "STK", "USD"):
-            raise BrokerError("IBKR contract and symbol disagree.")
-        self.verify()
-        if not self.ready:
-            raise BrokerError(UNAVAILABLE)
+        if (
+            (c.symbol, c.secType, c.currency) != (symbol, "STK", "USD")
+            or not 0 < c.conId < 10**12
+            or (conid is not None and str(c.conId) != conid)
+        ):
+            raise InvalidContract("IBKR contract and symbol disagree.")
+        return str(c.conId)
+
+    async def subscribe(self, symbol, conid):
+        if conid in self.tickers:
+            self.verify()
+            if not self.ready:
+                raise BrokerError(UNAVAILABLE)
+            if self.tickers[conid].contract.symbol != symbol:
+                raise InvalidContract("IBKR contract and symbol disagree.")
+            return
+        await self.resolve(symbol, conid)
+        stock = Stock(symbol, "SMART", "USD", conId=int(conid))
         ticker = self.ib.reqMktData(stock)
         ticker.marketDataType = 0  # require an explicit real-time entitlement callback
         self.tickers[conid] = ticker
+        token = self.subscriptions[conid] = object()
 
         def update(t):
             if not self.ready or self.tickers.get(conid) is not t:
                 return
             fields = {1: "bid", 2: "ask", 4: "last", 8: "volume"}
-            packet = {"conid": conid, "symbol": symbol, "at": t.time, "mode": t.marketDataType}
+            packet = {
+                "conid": conid, "symbol": symbol, "at": t.time, "mode": t.marketDataType,
+                "subscription": token,
+            }
             for tick in t.ticks:
                 if tick.tickType in fields:
                     packet[fields[tick.tickType]] = tick.size if tick.tickType == 8 else tick.price

@@ -22,6 +22,7 @@ def test_protected_routes_reject_missing_session_before_dispatch():
     for path in [
         "/api/state",
         "/api/feed/report",
+        "/api/chart/TSLA",
         "/api/reports",
         "/api/reports/trades.csv",
         f"/api/decisions/{uuid4()}",
@@ -35,7 +36,7 @@ def test_protected_routes_reject_missing_session_before_dispatch():
         assert response.status_code == 401
         assert response.headers["Cache-Control"] == "no-store"
         assert set(response.json()) == {"profile", "detail"}
-    for command in ["connect", "reconcile", "disconnect", "stop", "history", "logout"]:
+    for command in ["connect", "reconcile", "disconnect", "stop", "history", "watchlist", "logout"]:
         assert send("POST", "/api/" + command, json={}).status_code == 401
 
 

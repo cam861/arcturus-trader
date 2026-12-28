@@ -11,8 +11,8 @@ from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from . import config, db, paper_wire, risk
-from .paper_wire import reference
 from .history import NY
+from .paper_wire import reference
 from .risk import ALLOCATION, ZERO, Capacity, PaperError, instant, number, require
 
 SCHEMA = """

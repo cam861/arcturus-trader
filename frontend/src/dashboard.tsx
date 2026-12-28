@@ -164,7 +164,8 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
             <SidebarTrigger className="size-9" />
             <Environment profile={state.profile} />
             <span className="min-w-0 truncate font-mono text-xs lg:text-sm">
-              {state.broker?.account ?? (state.account ? "Unverified" : "Unlinked")}
+              {state.broker?.account ??
+                (state.account ? "Unverified" : "Unlinked")}
             </span>
             <span className="hidden border-l pl-3 text-muted-foreground lg:block">
               {engine(state)}
@@ -190,7 +191,10 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
                   : "text-warning",
               )}
             >
-              IBKR {state.broker_status === "connected" ? "observing" : state.broker_status}
+              IBKR{" "}
+              {state.broker_status === "connected"
+                ? "observing"
+                : state.broker_status}
             </span>
             <span>NY {clock("America/New_York", now)}</span>
             <span>Brisbane {clock("Australia/Brisbane", now)}</span>
@@ -244,7 +248,11 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               />
             )}
             {page === "scanner" && (
-              <Scanner state={state} stale={unavailable || !!stale} />
+              <Scanner
+                state={state}
+                controls={{ ...controls, disabled: controls.disabled || slow }}
+                stale={unavailable || !!stale}
+              />
             )}
           </Suspense>
           {page === "overview" && (

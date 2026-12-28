@@ -1,5 +1,12 @@
 import { useState } from "react";
-import { FileDown, Radio } from "lucide-react";
+import {
+  Archive,
+  ArchiveRestore,
+  FileDown,
+  Plus,
+  Radio,
+  X,
+} from "lucide-react";
 import {
   Bar,
   CartesianGrid,
@@ -8,7 +15,9 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
-import type { State } from "@/api";
+import type { Controls, State, Ticker } from "@/api";
+import { TickerSearch } from "@/ticker-search";
+import { Input } from "@/ui/input";
 import { cn } from "@/utils";
 import { ChartContainer, ChartTooltip } from "@/ui/chart";
 import { Card } from "@/ui/card";
@@ -21,6 +30,7 @@ import {
   type Intraday,
   formatted,
   number,
+  nyDate,
   nyTime,
   useRead,
 } from "@/trading";
@@ -32,28 +42,85 @@ function QuoteStatus({ quote }: { quote: Quote }) {
   return <Status status={quote.fresh ? "Real-time" : "Stale"} />;
 }
 
-function PriceChart({ quote }: { quote: Quote }) {
+type Entry = State["watchlist"][number];
+function PriceChart({
+  item,
+  quote,
+  disabled,
+  edit,
+}: {
+  item: Entry;
+  quote?: Quote;
+  disabled: boolean;
+  edit: (symbol: string, archive: boolean) => void;
+}) {
   const [range, setRange] = useState(0);
+  const [session, setSession] = useState("");
+  const today = nyDate(new Date());
   const resource = useRead<Intraday>(
-    "/api/chart/" + encodeURIComponent(quote.symbol),
-    5000,
+    "/api/chart/" +
+      encodeURIComponent(item.symbol) +
+      (session ? "?session=" + session : ""),
+    session && session !== today ? undefined : 5000,
   );
   const { data } = resource;
   const bars = data?.bars.slice(-range) ?? [];
-  const points = bars.map((b) => ({
-    ...b,
-    time: nyTime(b.at),
-    volume: number(b.volume),
-    close: number(b.close),
-    vwap: number(b.vwap),
-  }));
+  // Break the line across missing minutes without putting invented bars in the table.
+  const points = bars.flatMap((b, i) => {
+    const point = {
+      ...b,
+      time: nyTime(b.at),
+      volume: number(b.volume),
+      close: number(b.close),
+      vwap: number(b.vwap),
+    };
+    if (!i || Date.parse(b.at) - Date.parse(bars[i - 1].at) <= 60_000)
+      return [point];
+    return [
+      { ...point, time: "Gap", volume: null, close: null, vwap: null },
+      point,
+    ];
+  });
   return (
     <Card className="min-w-0 gap-5 p-5 shadow-none">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
-          <h2 className="font-mono text-xl">{quote.symbol}</h2>
-          <QuoteStatus quote={quote} />
+          <h2 className="font-mono text-xl">{item.symbol}</h2>
+          {item.archived ? (
+            <Status status="Archived" />
+          ) : (
+            quote && <QuoteStatus quote={quote} />
+          )}
         </div>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={disabled}
+          title={
+            item.archived
+              ? "Resume streaming"
+              : "Stop streaming and retain history"
+          }
+          onClick={() => edit(item.symbol, !item.archived)}
+        >
+          {item.archived ? <ArchiveRestore /> : <Archive />}
+          {item.archived ? "Restore" : "Archive"} {item.symbol}
+        </Button>
+      </div>
+      {item.name && (
+        <p className="-mt-4 text-sm text-muted-foreground">{item.name}</p>
+      )}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Input
+          type="date"
+          aria-label="Chart session (New York)"
+          className="h-8 w-auto"
+          value={session || today}
+          max={today}
+          onChange={(e) =>
+            setSession(e.target.value === today ? "" : e.target.value)
+          }
+        />
         <div className="flex gap-1" role="group" aria-label="Displayed bars">
           {[30, 60, 0].map((n) => (
             <Button
@@ -68,26 +135,33 @@ function PriceChart({ quote }: { quote: Quote }) {
           ))}
         </div>
       </div>
-      <div className="grid grid-cols-2 gap-4 text-xs sm:grid-cols-4">
-        {(
-          [
-            ["Bid", quote.bid],
-            ["Ask", quote.ask],
-            ["VWAP", quote.vwap],
-            ["Age (s)", quote.age_seconds],
-          ] as const
-        ).map(([label, value]) => (
-          <div className="grid gap-1" key={label}>
-            <span className="text-muted-foreground">{label}</span>
-            <span className="font-mono text-sm">{formatted(value)}</span>
-          </div>
-        ))}
-      </div>
+      {item.archived && (
+        <p className="text-sm text-muted-foreground">
+          Streaming stopped. Select a date to view saved bars.
+        </p>
+      )}
+      {quote && !session && (
+        <div className="grid grid-cols-2 gap-4 text-xs sm:grid-cols-4">
+          {(
+            [
+              ["Bid", quote.bid],
+              ["Ask", quote.ask],
+              ["VWAP", quote.vwap],
+              ["Age (s)", quote.age_seconds],
+            ] as const
+          ).map(([label, value]) => (
+            <div className="grid gap-1" key={label}>
+              <span className="text-muted-foreground">{label}</span>
+              <span className="font-mono text-sm">{formatted(value)}</span>
+            </div>
+          ))}
+        </div>
+      )}
       {!data ? (
         <Loading {...resource} />
       ) : !bars.length ? (
         <p className="border-t pt-4 text-muted-foreground">
-          No IBKR bars recorded for {quote.symbol} in this session.
+          No IBKR bars recorded for {item.symbol} in this session.
         </p>
       ) : (
         <>
@@ -138,7 +212,7 @@ function PriceChart({ quote }: { quote: Quote }) {
                 content={({ active, payload }) => {
                   const point = payload?.[0]?.payload as
                     (typeof points)[number] | undefined;
-                  return active && point ? (
+                  return active && point && point.close != null ? (
                     <div className="grid gap-1 rounded-md border bg-popover p-3 font-mono text-xs shadow-lg">
                       <strong>
                         {point.time} ET ·{" "}
@@ -206,7 +280,8 @@ function PriceChart({ quote }: { quote: Quote }) {
         </>
       )}
       <p className="text-xs text-muted-foreground">
-        IBKR · Contract {quote.conid} · Last quote {timestamp(quote.at)}
+        IBKR · Contract {item.conid}
+        {quote && " · Last quote " + timestamp(quote.at)}
       </p>
     </Card>
   );
@@ -329,15 +404,69 @@ function Qualification({ feed }: { feed: Feed }) {
   );
 }
 
+function AddSymbol({
+  state,
+  disabled,
+  edit,
+}: {
+  state: State;
+  disabled: boolean;
+  edit: (symbol: string, archive: boolean) => void;
+}) {
+  const [ticker, setTicker] = useState<Ticker>();
+  const existing = state.watchlist.find((row) => row.symbol === ticker?.symbol);
+  const duplicate = existing && !existing.archived && !existing.error;
+  return (
+    <form
+      className="grid gap-3 border-b p-4 text-sm"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (ticker && !disabled && !duplicate) edit(ticker.symbol, false);
+      }}
+    >
+      <TickerSearch value={ticker} onChange={setTicker} />
+      <Button size="sm" disabled={disabled || !ticker || duplicate}>
+        {duplicate
+          ? "Already on watchlist"
+          : existing?.archived
+            ? "Restore symbol"
+            : existing?.error
+              ? "Retry lookup"
+              : "Add to watchlist"}
+      </Button>
+      <p className="text-xs text-muted-foreground">
+        US stocks and ETFs. IBKR verifies each ticker before streaming.
+      </p>
+    </form>
+  );
+}
+
 export default function Scanner({
   state,
   stale,
+  controls,
 }: {
   state: State;
   stale: boolean;
+  controls: Controls;
 }) {
-  const { feed, scanner } = state;
+  const { feed, scanner, watchlist } = state;
   const [symbol, setSymbol] = useState("");
+  const [archived, setArchived] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const locked = state.run.running || state.run.intents.length > 0;
+  const disabled = controls.disabled || locked;
+  const items = watchlist.filter((row) => row.archived === archived);
+  const activeCount = watchlist.filter((row) => !row.archived).length;
+  const selected = items.find((row) => row.symbol === symbol) ?? items[0];
+  function edit(ticker: string, archive: boolean) {
+    void controls.run("watchlist", { symbol: ticker, archive });
+    if (!archive) {
+      setSymbol(ticker);
+      setArchived(false);
+      setAdding(false);
+    }
+  }
   const quotes = feed.symbols.map((q) => {
     const age = q.at ? (Date.now() - Date.parse(q.at)) / 1000 : null;
     return {
@@ -346,7 +475,9 @@ export default function Scanner({
       fresh: q.fresh && !stale && age != null && age >= 0 && age <= 2,
     };
   });
-  const current = quotes.find((q) => q.symbol === symbol) ?? quotes[0];
+  const current = !archived
+    ? quotes.find((q) => q.symbol === selected?.symbol)
+    : undefined;
   return (
     <>
       <div className="flex flex-wrap items-center gap-3">
@@ -361,40 +492,140 @@ export default function Scanner({
         </div>
         <span className="text-sm text-muted-foreground">{feed.message}</span>
       </div>
-      {current && (
-        <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[19rem_minmax(0,1fr)]">
-          <Card className="gap-0 overflow-hidden py-0 shadow-none">
-            <div className="flex items-center justify-between border-b px-4 py-3">
-              <h2>Watchlist</h2>
-              <span className="text-xs text-muted-foreground">
-                {feed.symbols.length} symbols
-              </span>
-            </div>
-            <div className="max-h-60 divide-y overflow-y-auto xl:max-h-[28rem]">
-              {quotes.map((q) => (
+      <div className="grid min-w-0 items-start gap-5 xl:grid-cols-[20rem_minmax(0,1fr)]">
+        <Card className="min-w-0 gap-0 py-0 shadow-none">
+          <div className="flex items-center justify-between px-4 py-3">
+            <h2>Watchlist</h2>
+            <Button
+              variant={adding ? "ghost" : "outline"}
+              size="sm"
+              disabled={locked}
+              aria-expanded={adding}
+              onClick={() => setAdding(!adding)}
+            >
+              {adding ? (
+                <>
+                  <X /> Close
+                </>
+              ) : (
+                <>
+                  <Plus /> Add symbol
+                </>
+              )}
+            </Button>
+          </div>
+          {locked && (
+            <p className="px-4 pb-3 text-xs text-muted-foreground">
+              Edits are locked during a paper run or while strategy exposure
+              remains.
+            </p>
+          )}
+          {adding && (
+            <AddSymbol state={state} disabled={disabled} edit={edit} />
+          )}
+          <div
+            className="flex gap-1 border-b px-3 pb-2 pt-1"
+            role="group"
+            aria-label="Watchlist view"
+          >
+            {[false, true].map((isArchive) => (
+              <Button
+                key={String(isArchive)}
+                variant={isArchive === archived ? "secondary" : "ghost"}
+                size="sm"
+                aria-pressed={archived === isArchive}
+                onClick={() => setArchived(isArchive)}
+              >
+                {isArchive ? "Archived" : "Active"}{" "}
+                <span className="text-xs text-muted-foreground">
+                  {isArchive ? watchlist.length - activeCount : activeCount}
+                </span>
+              </Button>
+            ))}
+          </div>
+          <div className="max-h-64 divide-y overflow-y-auto rounded-b-xl xl:max-h-[28rem]">
+            {items.length === 0 && (
+              <p className="p-4 text-sm text-muted-foreground">
+                {archived
+                  ? "No archived symbols."
+                  : "Add a symbol to start watching."}
+              </p>
+            )}
+            {items.map((item) => {
+              const q = quotes.find((row) => row.symbol === item.symbol);
+              return (
                 <button
-                  key={q.symbol}
-                  aria-pressed={q.symbol === current.symbol}
-                  onClick={() => setSymbol(q.symbol)}
+                  key={item.symbol}
+                  aria-pressed={item.symbol === selected.symbol}
+                  onClick={() => setSymbol(item.symbol)}
                   className="grid w-full grid-cols-2 gap-y-1 px-4 py-3 text-left hover:bg-muted focus-visible:-outline-offset-2 aria-pressed:bg-info/10"
                 >
-                  <span className="font-mono font-semibold">{q.symbol}</span>
-                  <span className="text-right font-mono">
-                    {formatted(q.last)}
-                  </span>
-                  <QuoteStatus quote={q} />
-                  <span className="text-right text-xs text-muted-foreground">
-                    {q.coverage == null
-                      ? "—"
-                      : formatted(q.coverage * 100, 1) + "% coverage"}
-                  </span>
+                  <span className="font-mono font-semibold">{item.symbol}</span>
+                  {archived ? (
+                    <span className="col-span-2 truncate text-xs text-muted-foreground">
+                      {item.name ?? "Saved history"}
+                    </span>
+                  ) : q ? (
+                    <>
+                      <span className="text-right font-mono">
+                        {formatted(q.last)}
+                      </span>
+                      <QuoteStatus quote={q} />
+                      <span className="text-right text-xs text-muted-foreground">
+                        {q.coverage == null
+                          ? "—"
+                          : formatted(q.coverage * 100, 1) + "% coverage"}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="justify-self-end">
+                      <Status status={item.error ? "Error" : "Pending"} />
+                    </span>
+                  )}
                 </button>
-              ))}
+              );
+            })}
+          </div>
+        </Card>
+        {selected?.conid ? (
+          <PriceChart
+            key={selected.symbol}
+            item={selected}
+            quote={current}
+            disabled={disabled}
+            edit={edit}
+          />
+        ) : selected ? (
+          <Card className="gap-3 p-5 shadow-none">
+            <h2>{selected.symbol}</h2>
+            <p className="text-sm text-muted-foreground" role="status">
+              {selected.error ??
+                (state.worker_online && state.broker_status === "connected"
+                  ? "Verifying the US contract with IBKR…"
+                  : "Waiting for a verified IBKR connection. Connect from Accounts to start streaming.")}
+            </p>
+            <div className="flex gap-2">
+              {selected.error && (
+                <Button
+                  size="sm"
+                  disabled={disabled}
+                  onClick={() => edit(selected.symbol, false)}
+                >
+                  Retry lookup
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={disabled}
+                onClick={() => edit(selected.symbol, true)}
+              >
+                {selected.error ? "Remove" : "Cancel lookup"}
+              </Button>
             </div>
           </Card>
-          <PriceChart key={current.symbol} quote={current} />
-        </div>
-      )}
+        ) : null}
+      </div>
       <Records
         title="Opening range scanner"
         identify={(candidate) => candidate.symbol}

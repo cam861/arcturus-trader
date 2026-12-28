@@ -27,7 +27,7 @@ services:
   worker:
     environment:
       <<: *research
-      # Verify contracts and rights before subscribing. An empty list turns the feed off.
+      # Seed an empty watchlist only. Verify contract IDs and rights, then manage it in Scanner.
       FEED_CONIDS: "SPY:756733,AAPL:265598,MSFT:272093"
       FEED_START: ""
       # Uncomment only after verifying whether TWS cumulative volume counts shares (1) or lots (100).

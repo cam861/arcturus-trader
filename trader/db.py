@@ -71,13 +71,14 @@ def connect():
 
 
 def migrate():
-    from . import alerts, analyst, books, engine, feed, library, paper
+    from . import alerts, analyst, books, engine, feed, library, paper, watchlist
 
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(8100)")
         for schema in (
             SCHEMA,
             library.SCHEMA,
+            watchlist.SCHEMA,
             engine.SCHEMA,
             feed.SCHEMA,
             analyst.SCHEMA,

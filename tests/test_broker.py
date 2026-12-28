@@ -4,9 +4,9 @@ import asyncio
 import struct
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from ib_async import AccountValue, Stock, Ticker
+from ib_async import AccountValue, ContractDetails, Stock, Ticker
 from ib_async.objects import TickData
 
 from trader import broker, config
@@ -150,11 +150,35 @@ class SocketTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sockets), 1)
         self.assertEqual(self.requests.count(6), 2)
 
+    async def test_archive_during_retained_recovery_and_restore(self):
+        await self.observe()
+        s = self.gateway.session
+        stock = Stock("SPY", "SMART", "USD", conId=123)
+        s.ib.reqContractDetailsAsync = AsyncMock(return_value=[ContractDetails(contract=stock)])
+        await s.subscribe("SPY", "123")
+        original = s.tickers["123"]
+        s._error(-1, 1100, "", None)
+        s._error(-1, 1102, "", None)
+        s.changed.clear()
+        await self.observe()
+        self.assertEqual(await s.retain({"SPY": "123"}), {"123"})
+        original.updateEvent.emit(original)
+        queued = s.packets.get_nowait()
+        self.assertEqual(await s.retain({}), set())
+        self.assertFalse(s.ib.wrapper.reqId2Ticker)
+        await s.subscribe("SPY", "123")
+        self.assertIsNot(original, s.tickers["123"])
+        self.assertIsNot(queued["subscription"], s.subscriptions["123"])
+        original.updateEvent.emit(original)
+        self.assertTrue(s.packets.empty())
+        await self.observe()
+        self.assertEqual([r for r in self.requests if r in (1, 2)], [1, 2, 1])
+        self.assertEqual(len(self.sockets), 1)
+
     async def test_price_callback_rejects_old_ticker(self):
         await self.observe()
         s = self.gateway.session
         stock = Stock("SPY", "SMART", "USD", conId=123)
-        from ib_async import ContractDetails
         with patch.object(s.ib, "reqContractDetailsAsync", return_value=asyncio.sleep(
             0, result=[ContractDetails(contract=stock)]
         )):
