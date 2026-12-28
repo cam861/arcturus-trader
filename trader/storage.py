@@ -1,234 +1,256 @@
-"""Single-writer shared drive. Only explicit registration may create a marker."""
+"""S3 market data. One publishing worker per profile, elected by PostgreSQL."""
 
-import fcntl
-import os
-import shutil
-import stat
-import tempfile
+import hashlib
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from pathlib import Path
-from uuid import UUID
+from functools import cache
+from urllib.parse import urlsplit
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from . import config
 
-MARKER = ".arcturus-store"
+PREFIX = f"arcturus/{config.PROFILE}/"
 GB = 1_000_000_000
 LIMIT = 500 * GB
 ROUTINE_LIMIT = 450 * GB
-FREE_FLOOR = 20 * GB
+TRANSFERS = 20
+LOCK = threading.Lock()
 
 
 class HistoryError(Exception):
     """A message safe to display to the operator."""
 
 
-def _identity(store_id: str) -> bytes:
+@contextmanager
+def _safe():
     try:
-        return f"arcturus-v1 {UUID(store_id)}\n".encode("ascii")
-    except (ValueError, AttributeError, TypeError):
-        raise HistoryError("Configure a valid shared store UUID.") from None
+        yield
+    except (ClientError, BotoCoreError, OSError, ValueError, KeyError, TypeError):
+        raise HistoryError("S3 unavailable. Check the endpoint, bucket and credentials.") from None
 
 
-def _directory(path: Path) -> None:
-    if not stat.S_ISDIR(path.lstat().st_mode):
-        raise HistoryError("Shared store path must be a directory without symlinks.")
+def _endpoint(settings):
+    bucket = settings["bucket"]
+    url = settings["endpoint"].rstrip("/").removesuffix("/" + bucket)
+    parsed = urlsplit(url)
+    if (
+        not bucket
+        or "/" in bucket
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.scheme not in ("https", "http")
+        or (
+            parsed.scheme == "http"
+            and parsed.hostname not in ("localhost", "127.0.0.1", "::1", "rustfs")
+        )
+    ):
+        raise HistoryError("Use an HTTPS S3 endpoint or a local RustFS endpoint.")
+    return url
 
 
-def register(root: Path, store_id: str) -> None:
-    """Refuse to adopt existing files or create a missing mount point."""
-    marker = _identity(store_id)
-    try:
-        _directory(root)
-        if any(root.iterdir()):
-            raise HistoryError("Register an empty directory on the verified volume.")
-        with (root / MARKER).open("xb") as handle:
-            handle.write(marker)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except OSError:
-        raise HistoryError("Cannot register store. Check mount and write access.") from None
+def _client(settings):
+    if not settings["access_key"] or not settings["secret"]:
+        raise HistoryError("Missing S3 credentials.")
+    return boto3.session.Session().client(
+        "s3",
+        region_name=settings.get("region") or "us-east-1",
+        endpoint_url=_endpoint(settings),
+        aws_access_key_id=settings["access_key"],
+        aws_secret_access_key=settings["secret"],
+        config=Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path"},
+            request_checksum_calculation="when_required",
+            retries={"total_max_attempts": 3, "mode": "standard"},
+            max_pool_connections=TRANSFERS + 4,
+            connect_timeout=4,
+            read_timeout=10,
+        ),
+    )
 
 
-def _check_capacity(used: int, free: int, reservation: int) -> None:
-    if used + reservation >= ROUTINE_LIMIT:
-        raise HistoryError("Shared data would reach the 450 GB routine limit.")
-    if free - reservation < FREE_FLOOR:
-        raise HistoryError("Keep at least 20 GB of physical free space.")
+@cache
+def _connection():
+    with _safe():
+        settings = json.loads(config.secret("s3"))
+        identity = hashlib.sha256(
+            f"{_endpoint(settings)}/{settings['bucket']}/{PREFIX}".encode()
+        ).hexdigest()
+        return _client(settings), settings["bucket"], identity
 
 
-def _usage(directory: Path) -> int:
-    total = 0
-    with os.scandir(directory) as files:
-        for item in files:
-            try:
-                info = item.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue  # A staged file was published or discarded during the scan.
-            if stat.S_ISDIR(info.st_mode):
-                total += _usage(Path(item.path))
-            elif not stat.S_ISREG(info.st_mode):
-                raise HistoryError("Unsafe file found in shared store.")
-            total += max(info.st_size, info.st_blocks * 512)
-    return total
+def _key(key):
+    if any(part in ("", ".", "..") for part in key.split("/")) or "\\" in key:
+        raise HistoryError("Invalid dataset key.")
+    return PREFIX + key
 
 
 class Store:
-    def __init__(self, root: Path, store_id: str):
-        self.root = root
-        self.identity = _identity(store_id)
-        self.marker = root / MARKER
-        self.device = self._verify()
+    def __init__(self):
+        self.client, self.bucket, self.identity = _connection()
+        self.reservation_lock = threading.Lock()
         self.remaining = 0
         self.locked = False
 
-    def _verify(self) -> tuple[int, int]:
-        _directory(self.root)
-        info = self.marker.lstat()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_size != len(self.identity)
-            or self.marker.read_bytes() != self.identity
-        ):
-            raise HistoryError("Shared volume marker mismatch.")
-        return info.st_dev, info.st_ino
+    def verify(self):
+        with _safe():
+            self.client.head_bucket(Bucket=self.bucket)
 
-    def verify(self) -> None:
-        if self.device != self._verify():
-            raise HistoryError("Shared volume changed during operation.")
+    def _objects(self, subdir=""):
+        with _safe():
+            pages = self.client.get_paginator("list_objects_v2").paginate(
+                Bucket=self.bucket, Prefix=PREFIX + subdir
+            )
+            for page in pages:
+                yield from page.get("Contents", [])
+
+    def candidates(self, keys):
+        """List session manifests once for long ranges. Never infer absence from a partial list."""
+        if len(keys) < TRANSFERS:
+            return keys
+        found = {}
+        for count, obj in enumerate(self._objects("manifests/massive/sessions/"), 1):
+            key = obj["Key"].removeprefix(PREFIX)
+            if key in keys:
+                found[key] = keys[key]
+            # With a large library, bounded parallel GETs beat scanning the whole bucket.
+            if count >= 1000 * max(2, len(keys) // (TRANSFERS * 2)):
+                return keys
+        return found
+
+    @staticmethod
+    def map_sessions(operation, items):
+        # Wait for in-flight transfers even on failure before releasing the writer lock.
+        with ThreadPoolExecutor(TRANSFERS, thread_name_prefix="s3") as pool:
+            return list(pool.map(operation, items))
+
+    def ranges(self):
+        prefix = "manifests/massive/ranges/"
+        return sorted(
+            obj["Key"].removeprefix(PREFIX + prefix).removesuffix(".json")
+            for obj in self._objects(prefix)
+            if obj["Key"].endswith(".json")
+        )
+
+    def _fetch(self, method, key):
+        try:
+            return method(Bucket=self.bucket, Key=_key(key))
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                raise FileNotFoundError(key) from None
+            raise HistoryError("S3 read failed.") from None
+        except BotoCoreError:
+            raise HistoryError("S3 connection failed.") from None
+
+    def stamp(self, key):
+        meta = self._fetch(self.client.head_object, key)
+        return meta["ETag"], meta["LastModified"], meta["ContentLength"]
+
+    def read(self, key, maximum):
+        obj = self._fetch(self.client.get_object, key)
+        with _safe(), obj["Body"] as body:
+            if obj["ContentLength"] > maximum:
+                raise HistoryError("S3 object exceeds size limit.")
+            data = body.read(maximum + 1)
+            if len(data) != obj["ContentLength"]:
+                raise HistoryError("Incomplete S3 object.")
+            return data
 
     @contextmanager
     def writer(self):
-        # One reservation at a time, including network acquisition. The OS
-        # releases the lock on exit/crash. Any leftover bytes still count.
-        with self.marker.open("r+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            self.verify()
+        with LOCK:
             self.locked = True
             try:
                 yield
             finally:
                 self.remaining = 0
                 self.locked = False
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
-    def reserve(self, size: int, used: int | None = None) -> int:
-        """Return managed usage. Pass it back, plus later writes, to skip rescanning the drive."""
+    def usage(self):
+        # Count every object, including interrupted publications. Reconcile periodically.
+        with _usage_lock:
+            used, checked = _usage.get(self.identity, (0, None))
+            if checked is None or time.monotonic() - checked >= 900:
+                used = sum(obj["Size"] for obj in self._objects())
+                _usage[self.identity] = used, time.monotonic()
+            return used
+
+    def reserve(self, size):
         if not self.locked:
             raise HistoryError("Storage reservation requires a writer lock.")
-        self.verify()
-        used = _usage(self.root) if used is None else used
-        _check_capacity(used, shutil.disk_usage(self.root).free, size)
+        used = self.usage()
+        if used + size >= ROUTINE_LIMIT:
+            raise HistoryError("Shared data would reach the 450 GB routine limit.")
         self.remaining = size
         return used
 
-    def _path(self, key: str, create: bool = False) -> Path:
-        relative = Path(key)
-        if relative.is_absolute() or ".." in relative.parts or not relative.parts:
-            raise HistoryError("Invalid dataset key.")
-        self.verify()
-        path = self.root
-        for part in relative.parts[:-1]:
-            path /= part
-            if create:
-                path.mkdir(exist_ok=True, mode=0o750)
-            _directory(path)
-        return path / relative.name
-
-    @staticmethod
-    def candidates(keys):
-        return keys
-
-    @staticmethod
-    def map_sessions(operation, items):
-        return list(map(operation, items))
-
-    def ranges(self):
-        return sorted(path.stem for path in (self.root / "manifests/massive/ranges").glob("*.json"))
-
-    def stamp(self, key):
-        info = self._path(key).lstat()
-        return info.st_ino, info.st_ctime_ns, info.st_size
-
-    def read(self, key: str, maximum: int) -> bytes:
-        path = self._path(key)
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
-            raise HistoryError("Invalid file in shared store.")
-        return path.read_bytes()
-
-    def publish(self, key: str, data: bytes) -> None:
-        # Conservatively account for directory entries and block rounding.
-        cost = len(data) + 65536
-        if cost > self.remaining:
-            raise HistoryError("Dataset exceeded its storage reservation.")
-        _check_capacity(0, shutil.disk_usage(self.root).free, cost)
-        path = self._path(key, create=True)
-        if path.exists() or path.is_symlink():
-            if self.read(key, len(data)) != data:
-                raise HistoryError("Existing dataset conflicts with this revision.")
-            return
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".partial-") as stage:
-            stage.write(data)
-            stage.flush()
-            os.fsync(stage.fileno())
-            stage.seek(0)
-            if stage.read() != data:
-                raise HistoryError("Staged dataset failed verification.")
-            self.verify()
-            os.chmod(stage.name, 0o640)
-            os.link(stage.name, path)  # atomic, never replaces a pinned revision
-            directory = os.open(path.parent, os.O_DIRECTORY)
+    def _put(self, key, data):
+        created = True
+        with _safe():
             try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        self.remaining -= cost
+                self.client.put_object(
+                    Bucket=self.bucket, Key=_key(key), Body=data, IfNoneMatch="*"
+                )
+            except ClientError as exc:
+                if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                    raise
+                created = False
+        if self.read(key, len(data)) != data:
+            raise HistoryError("S3 object conflicts with this revision.")
+        return created
+
+    def publish(self, key, data):
+        cost = len(data) + 65536
+        with self.reservation_lock:
+            if not self.locked or cost > self.remaining:
+                raise HistoryError("S3 publication requires a sufficient reservation.")
+            self.remaining -= cost
+        try:
+            if not self._put(key, data):
+                with self.reservation_lock:
+                    self.remaining += cost
+                return
+        except (HistoryError, OSError):
+            with _usage_lock:
+                _usage.pop(self.identity, None)
+            raise
+        with _usage_lock:
+            if self.identity in _usage:
+                used, checked = _usage[self.identity]
+                _usage[self.identity] = used + len(data), checked
 
 
-def open_store(root, store_id):
-    if config.R2_ROLE:
-        from .r2 import R2Store
-
-        return R2Store(store_id)
-    return Store(root, store_id)
+_usage_lock = threading.Lock()
+_usage = {}
 
 
-def status(root: Path, store_id: str) -> dict:
+def status() -> dict:
     result = {
         "ready": False,
         "used_bytes": None,
-        "free_bytes": None,
         "limit_bytes": LIMIT,
         "routine_limit_bytes": ROUTINE_LIMIT,
     }
     try:
-        store = open_store(root, store_id)
-        if config.R2_ROLE:
-            store.refresh_reader()
-            used = store.usage()
-            result.update(used_bytes=used)
-            if used >= ROUTINE_LIMIT:
-                raise HistoryError("Shared data reached the 450 GB routine limit.")
-            result.update(
-                ready=True,
-                message="Cloudflare R2 above 350 GB."
-                if used >= 350 * GB
-                else "Cloudflare R2 verified.",
-            )
-            return result
-        used = _usage(root)
-        free = shutil.disk_usage(root).free
+        store = Store()
         store.verify()
-        result.update(used_bytes=used, free_bytes=free)
-        _check_capacity(used, free, 0)
+        used = store.usage()
+        result["used_bytes"] = used
+        if used >= ROUTINE_LIMIT:
+            raise HistoryError("Shared data reached the 450 GB routine limit.")
         result.update(
             ready=True,
-            message="Shared storage above 350 GB."
-            if used >= 350 * GB
-            else "Shared store verified.",
+            message="S3 storage above 350 GB." if used >= 350 * GB else "S3 storage verified.",
         )
     except HistoryError as error:
         result["message"] = str(error)
-    except OSError:
-        result["message"] = "Shared store unavailable. Check the registered volume."
     return result

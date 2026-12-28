@@ -103,7 +103,6 @@ export interface State {
     ready: boolean;
     message: string;
     used_bytes: number | null;
-    free_bytes: number | null;
     limit_bytes: number;
     routine_limit_bytes: number;
     warning?: string;

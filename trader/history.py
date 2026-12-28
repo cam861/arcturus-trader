@@ -1,6 +1,5 @@
-"""Completed US equity sessions from Massive, persisted in a registered shared store."""
+"""Completed US equity sessions from Massive, persisted in S3."""
 
-import argparse
 import csv
 import hashlib
 import io
@@ -12,7 +11,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from functools import cache
-from pathlib import Path
 from threading import Lock
 from zoneinfo import ZoneInfo
 
@@ -22,7 +20,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .storage import HistoryError, Store, open_store, register, status
+from .storage import HistoryError, Store, status
 
 __all__ = [
     "HistoryError",
@@ -353,7 +351,7 @@ def _acquire(
         return parts, reused
     with store.writer():
         # Refuse the whole range now if it can't fit. Batches below reserve their actual size.
-        used = store.reserve((len(sessions) - reused) * (MAX_PART + 150_000) + MAX_RANGE + 65536)
+        store.reserve((len(sessions) - reused) * (MAX_PART + 150_000) + MAX_RANGE + 65536)
     if not key or not key.strip():
         raise HistoryError("Configure the Massive API key.")
     with httpx.Client(
@@ -367,10 +365,9 @@ def _acquire(
                 batch = encoded[index : index + BATCH]
                 size = sum(len(data) + 150_000 for _, data in batch)
                 with store.writer():
-                    store.reserve(size, used)
+                    store.reserve(size)
                     store.map_sessions(publish, batch)
                     parts.update((entry["date"], entry) for entry, _ in batch)
-                used += size
                 progress(done + index + len(batch), len(sessions))
             done += len(group)
             progress(done, len(sessions))
@@ -382,8 +379,6 @@ def _acquire(
 
 
 def download(
-    root: Path,
-    store_id: str,
     key: str,
     symbol: str,
     start: date,
@@ -406,7 +401,7 @@ def download(
     }
     request = {"dataset": dataset, "start": start.isoformat(), "end": end.isoformat()}
     try:
-        store = open_store(root, store_id)
+        store = Store()
         parts, reused = _acquire(store, dataset, key, sessions, progress)
         manifest = _json(
             {
@@ -437,7 +432,7 @@ def download(
     except HistoryError:
         raise
     except OSError:
-        raise HistoryError("Shared storage error. Check volume, access and capacity.") from None
+        raise HistoryError("Shared storage error. Check S3 access and capacity.") from None
     except (
         ValueError,
         TypeError,
@@ -533,13 +528,13 @@ def _merge(store: Store, dataset: dict, ranges: list[dict]) -> dict:
     }
 
 
-def catalogue(root: Path, store_id: str, manifests: list[str] | None = None) -> list[dict]:
+def catalogue(manifests: list[str] | None = None) -> list[dict]:
     """Merge pinned ranges into one continuous, exportable entry per ticker and bar type.
 
     Without manifests, rebuild from every range in the configured store.
     """
     try:
-        store = open_store(root, store_id)
+        store = Store()
         rebuild = manifests is None
         if rebuild:
             manifests = store.ranges()
@@ -556,7 +551,7 @@ def catalogue(root: Path, store_id: str, manifests: list[str] | None = None) -> 
     except HistoryError:
         raise
     except (OSError, ValueError, KeyError, TypeError):
-        raise HistoryError("Cannot read the market data library. Check the volume.") from None
+        raise HistoryError("Cannot read the market data library. Check S3 access.") from None
 
 
 def tickers(key: str) -> dict[str, tuple[str, str]]:
@@ -602,17 +597,16 @@ def _csv_lines(tables: list[pa.Table]) -> Iterator[str]:
         yield output.getvalue()
 
 
-def export_csv(root: Path, store_id: str, manifest: str) -> Iterator[str]:
-    return _csv_lines(verified_tables(root, store_id, manifest)[1])
+def export_csv(manifest: str, *, reader) -> Iterator[str]:
+    return _csv_lines(verified_tables(manifest, reader=reader)[1])
 
 
-def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, list[pa.Table]]:
+def verified_tables(manifest: str, *, reader) -> tuple[dict, list[pa.Table]]:
     """Verify every referenced partition before sending the HTTP response."""
     try:
-        store = open_store(root, store_id)
-        pinned = _pinned(store, manifest)
-        tables = store.map_sessions(
-            lambda part: _load(store, pinned["dataset"], part), pinned["parts"]
+        pinned = _pinned(reader, manifest)
+        tables = reader.map_sessions(
+            lambda part: _load(reader, pinned["dataset"], part), pinned["parts"]
         )
         return pinned, tables
     except HistoryError:
@@ -627,35 +621,4 @@ def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, lis
         pa.ArrowException,
         OSError,
     ):
-        raise HistoryError(
-            "Cannot read verified dataset. Check registered volume and files."
-        ) from None
-
-
-def main():
-    parser = argparse.ArgumentParser(description="Register an empty data store.")
-    parser.add_argument("action", choices=["init", "init-r2"])
-    parser.add_argument("root", nargs="?", type=Path)
-    parser.add_argument("--store-id", required=True)
-    args = parser.parse_args()
-    try:
-        from . import config
-
-        if args.action == "init-r2":
-            from .r2 import R2Store
-
-            if args.root or config.R2_ROLE != "writer" or config.STORE_ID != args.store_id:
-                parser.error("Use the R2 worker with its configured store UUID.")
-            R2Store(args.store_id, initialize=True)
-            print("Paper R2 store registered.")
-            return
-        if not args.root or config.R2_ROLE:
-            parser.error("Specify a directory for local storage without the R2 overlay.")
-        register(args.root, args.store_id)
-    except HistoryError as error:
-        parser.error(str(error))
-    print("Shared data directory registered.")
-
-
-if __name__ == "__main__":
-    main()
+        raise HistoryError("Cannot read verified dataset. Check S3 access and objects.") from None

@@ -1,0 +1,55 @@
+# Local paper development. Only RustFS mounts the developer's data directory.
+name: arcturus-local
+services:
+  rustfs:
+    image: rustfs/rustfs@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620 # 1.1.0
+    restart: unless-stopped
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_ACCESS_KEY_FILE: /run/secrets/access_key
+      RUSTFS_SECRET_KEY_FILE: /run/secrets/secret
+      NO_PROXY: localhost,127.0.0.1,rustfs
+      no_proxy: localhost,127.0.0.1,rustfs
+    secrets: [access_key, secret]
+    volumes:
+      - type: bind
+        source: ${RUSTFS_DATA_PATH:?Set RUSTFS_DATA_PATH to an existing writable directory}
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+  bootstrap:
+    # Compose materializes environment-backed secrets before startup.
+    read_only: false
+    environment:
+      S3_ENDPOINT: http://rustfs:9000
+      S3_BUCKET: ${S3_BUCKET:-arcturus-paper}
+      S3_REGION: us-east-1
+    secrets: [access_key, secret]
+  init-bucket:
+    image: arcturus-app
+    pull_policy: never
+    entrypoint: ["python", "-m", "trader.init_bucket"]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-arcturus-paper}
+      NO_PROXY: rustfs
+      no_proxy: rustfs
+    secrets: [access_key, secret]
+    cap_drop: [ALL]
+  worker:
+    depends_on:
+      init-bucket:
+        condition: service_completed_successfully
+secrets:
+  access_key:
+    environment: S3_ACCESS_KEY
+  secret:
+    environment: S3_SECRET

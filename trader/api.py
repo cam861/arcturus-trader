@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import config, db, engine, feed, history, library, paper, replay, reports, strategy
+from .reader import WebReader
 from .telemetry import operation
 
 app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -150,7 +151,6 @@ def snapshot(conn, session):
             "ready": False,
             "message": "Waiting for storage check.",
             "used_bytes": None,
-            "free_bytes": None,
             "limit_bytes": 500_000_000_000,
             "routine_limit_bytes": 450_000_000_000,
         }
@@ -456,7 +456,7 @@ def held(conn, symbol, timespan, adjusted):
 
 def bars_csv(manifest, name):
     try:
-        lines = history.export_csv(config.ROOT, config.STORE_ID, manifest)
+        lines = history.export_csv(manifest, reader=WebReader())
     except history.HistoryError as exc:
         raise HTTPException(409, str(exc)) from None
     return StreamingResponse(
@@ -509,7 +509,7 @@ def decisions(conn, job):
 def replay_csv(job, recorded, name):
     try:
         with operation("history.replay"):
-            data = replay.coverage(config.ROOT, config.STORE_ID, job, recorded)
+            data = replay.coverage(job, recorded, reader=WebReader())
     except history.HistoryError as exc:
         raise HTTPException(409, str(exc)) from None
     return Response(

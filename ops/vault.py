@@ -103,16 +103,31 @@ def provision(prefix, live):
         print("Created", title)
 
 
-def r2_settings(live):
-    if live:
-        raise SystemExit("The Cloudflare storage overlay is for paper only.")
-    fields = {}
-    for name in ("bucket", "s3-api", "access-key", "secret-access-key"):
-        value = read_field("Cloudflare", name)
-        if not value:
-            raise SystemExit(f"Missing Cloudflare/{name}")
-        fields[name] = value
-    return json.dumps(fields)
+def s3_settings():
+    """Only bootstrap reads credentials. Local Compose supplies Docker secrets."""
+    if os.getenv("S3_ENDPOINT"):
+        settings = {
+            "endpoint": os.environ["S3_ENDPOINT"],
+            "bucket": os.environ["S3_BUCKET"],
+            "access_key": Path("/run/secrets/access_key").read_text().strip(),
+            "secret": Path("/run/secrets/secret").read_text().strip(),
+        }
+    else:
+        item = os.getenv("S3_ITEM", "S3")
+        # Existing vault entries may use the labels from the original import.
+        fields = {f["label"]: f.get("value") for f in op("get", item)["fields"] if f.get("label")}
+        settings = {
+            "bucket": fields.get("bucket"),
+            "endpoint": fields.get("endpoint") or fields.get("s3-api"),
+            "access_key": fields.get("access_key") or fields.get("access-key"),
+            "secret": fields.get("secret") or fields.get("secret-access-key"),
+        }
+        if fields.get("region"):
+            settings["region"] = fields["region"]
+    if not all(settings.values()):
+        raise SystemExit("Missing S3 bucket, endpoint, access_key or secret.")
+    settings["region"] = os.getenv("S3_REGION") or settings.get("region", "us-east-1")
+    return json.dumps(settings)
 
 
 def bootstrap(prefix, live):
@@ -129,8 +144,7 @@ def bootstrap(prefix, live):
     for switch, key in (("AI_ENABLED", "openai_key"), ("ALERTS_ENABLED", "alert_webhook")):
         if not live and os.getenv(switch) == "enabled":
             values[key] = read_field(f"{prefix} AI", key)
-    if os.getenv("R2_ENABLED") == "1":
-        values["r2"] = r2_settings(live)
+    values["s3"] = s3_settings()
     distribute(values)
 
 
@@ -142,7 +156,7 @@ def distribute(values):
         (
             "worker",
             10001,
-            ["db_password", "ibkr_account", "massive_key", "openai_key", "alert_webhook", "r2"],
+            ["db_password", "ibkr_account", "massive_key", "openai_key", "alert_webhook", "s3"],
         ),
     ]:
         for field in fields:

@@ -4,7 +4,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
 
 ## Start with the scanner
 
-1. Pull the latest `codex/observation-uat` branch. Preserve the existing gateway, certificate pin and shared drive in `compose.override.yaml`. Check [IBKR](ibkr.md) and [storage](history.md) before proceeding. For an existing data directory, keep the original registered store ID.
+1. Pull the latest `codex/observation-uat` branch. Preserve the existing gateway and certificate pin in `compose.override.yaml`. Check [IBKR](ibkr.md) and [storage](history.md) before proceeding. For local RustFS, include `-f compose.local.yaml` after `-f compose.yaml` in the commands below.
 2. Copy the [paper settings](../compose.research.yaml) once. The local copy is ignored by Git. Keep the two vault bootstrap settings in the normal environment file.
 
    ```sh
@@ -12,7 +12,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
    ```
 
 3. Verify each contract and sector, the benchmark and your streaming and retention entitlements. The three included contracts demonstrate a small watchlist. Adjust it before freezing the evaluation. Leave the AI, alert and order switches disabled. For an initial connectivity check, leave the date and volume units unset.
-4. Use these three files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add a fourth file for paid reviews. The following shell function keeps the existing local gateway and drive configuration.
+4. Use these three files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add a fourth file for paid reviews. The following shell function keeps the existing local gateway configuration.
 
    ```sh
    arcturus_paper() {
@@ -49,7 +49,7 @@ The [paper AI overlay](../compose.paper-ai.yaml) selects `gpt-5.4-mini-2026-03-1
 
 The overlay enables paid inference and records permission to share derived indicators for this paper UAT. **Paid calls can begin during observation, before Start.** The request contains a random ID, expiry, book, numeric context and instructions. D also includes rank, count and open risk. It omits account IDs and raw bars. Each review uses a strict JSON schema, no tools and a 512-token completion limit.
 
-On the paper host, keep the existing gateway, drive and watchlist files from the scanner setup. Confirm `Arcturus Trader Paper AI/openai_key` is populated in 1Password. The bootstrap reads the key with the OP CLI and mounts it only for the worker. Apply the AI file last so it takes precedence over the disabled values in earlier copies of the research template. Change settings between sessions with no unresolved paper exposure.
+On the paper host, keep the existing gateway, storage and watchlist files from the scanner setup. Confirm `Arcturus Trader Paper AI/openai_key` is populated in 1Password. The bootstrap reads the key with the OP CLI and mounts it only for the worker. Apply the AI file last so it takes precedence over the disabled values in earlier copies of the research template. Change settings between sessions with no unresolved paper exposure.
 
 ```sh
 arcturus_paper_ai() {

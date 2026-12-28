@@ -1,4 +1,4 @@
-"""Independent broker and disk loops. Neither holds a transaction during provider I/O."""
+"""Independent broker and storage loops. Neither holds a transaction during provider I/O."""
 
 import hashlib
 import time
@@ -18,6 +18,7 @@ from . import (
     history,
     library,
     paper,
+    reader,
     strategy,
 )
 from .telemetry import operation
@@ -103,7 +104,7 @@ def supervised(target, *args):
 
 def store_loop():
     while True:
-        store = history.status(config.ROOT, config.STORE_ID)
+        store = history.status()
         with db.connect() as conn:
             state = db.control(conn, lock=True)
             if not store["ready"]:
@@ -142,6 +143,7 @@ def broker_loop():
         for target, args in [
             (monitor, (account,)),
             (store_loop, ()),
+            (reader.serve, ()),
             (history_loop, (key,)),
             (library.ticker_loop, (key,)),
             (feed.run, ()),
@@ -187,13 +189,13 @@ def reporter(job):
 
 
 def index_library(dataset=None, manifest=None):
-    """Index one new range, or everything on the drive when no range is given."""
+    """Index one new range, or everything in the bucket when no range is given."""
     manifests = None
     if manifest:
         with db.connect() as conn:
             held = library.find(conn, *dataset)
         manifests = [manifest] + ([held["manifest"]] if held else [])
-    entries = history.catalogue(config.ROOT, config.STORE_ID, manifests)
+    entries = history.catalogue(manifests)
     with db.connect() as conn:
         library.record(conn, entries)
 
@@ -205,7 +207,7 @@ def history_loop(key):
             try:
                 index_library()
                 indexed = True
-            except Exception:  # noqa: BLE001 - an absent drive must never stop a paper run
+            except Exception:  # noqa: BLE001 - an unavailable bucket must never stop a paper run
                 if not reported:
                     reported = True
                     with db.connect() as conn:
@@ -223,9 +225,7 @@ def history_loop(key):
             with operation("massive.download"):
                 for field in ("start", "end"):
                     request[field] = date.fromisoformat(request[field])
-                result = history.download(
-                    config.ROOT, config.STORE_ID, key, **request, progress=reporter(job["id"])
-                )
+                result = history.download(key, **request, progress=reporter(job["id"]))
                 index_library(
                     (result["symbol"], result["timespan"], result["adjusted"]), result["manifest"]
                 )

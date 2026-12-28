@@ -16,8 +16,8 @@ x-app: &app
   environment: &runtime
     PROFILE: paper
     OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
-    NO_PROXY: "collector,db,localhost,127.0.0.1,host.docker.internal"
-    no_proxy: "collector,db,localhost,127.0.0.1,host.docker.internal"
+    NO_PROXY: "collector,db,rustfs,localhost,127.0.0.1,host.docker.internal"
+    no_proxy: "collector,db,rustfs,localhost,127.0.0.1,host.docker.internal"
   depends_on:
     db:
       condition: service_healthy
@@ -55,6 +55,8 @@ services:
       PROFILE: paper
       OP_SERVICE_ACCOUNT_TOKEN: ${OP_SERVICE_ACCOUNT_TOKEN:?Set OP_SERVICE_ACCOUNT_TOKEN}
       OP_VAULT: ${OP_VAULT:?Set OP_VAULT}
+      S3_ITEM: ${S3_ITEM:-S3}
+      S3_REGION: ${S3_REGION:-}
       OP_CONFIG_DIR: /tmp/op
     read_only: true
     tmpfs: [/tmp]
@@ -86,12 +88,14 @@ services:
     ports: ["127.0.0.1:8080:8080"]
     volumes:
       - web-secrets:/run/arcturus:ro
+      - exports:/run/exports:ro
   worker:
     <<: *app
     command: [worker]
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
       - worker-secrets:/run/arcturus:ro
+      - exports:/run/exports
   collector:
     image: otel/opentelemetry-collector-contrib:0.130.1
     command: ["--config=/etc/collector.yaml"]
@@ -107,3 +111,9 @@ volumes:
   web-secrets: *secrets
   worker-secrets: *secrets
   db-secrets: *secrets
+  exports:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec

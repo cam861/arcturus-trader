@@ -64,7 +64,6 @@ function Store({ store }: { store: State["store"] }) {
                 ["Used", store.used_bytes],
                 ["Total limit", store.limit_bytes],
                 ["Routine limit", store.routine_limit_bytes],
-                ["Drive free", store.free_bytes],
               ] as const
             ).map(([title, n]) =>
               n == null ? null : (
@@ -504,7 +503,7 @@ export function History({
                 className="size-4 shrink-0 accent-info"
                 required
               />
-              My subscription permits local storage of these bars.
+              My subscription permits storage in the configured bucket of these bars.
             </label>
             <div className="flex flex-wrap items-center justify-between gap-3 sm:col-span-2">
               <label className="flex min-h-10 items-center gap-2">

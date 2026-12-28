@@ -4,7 +4,7 @@ The Client Portal Web API provides **sampled market updates**. This implementati
 
 ## Before collecting evidence
 
-1. Confirm streaming subscriptions, paper sharing, private recording and analysis rights. Complete the [gateway setup](ibkr.md) and [shared drive registration](history.md). Disable execution during observation. Keep the operator's computer awake and its clock synchronized.
+1. Confirm streaming subscriptions, paper sharing, private recording and analysis rights. Complete the [gateway setup](ibkr.md) and [S3 setup](history.md). Disable execution during observation. Keep the operator's computer awake and its clock synchronized.
 2. Select a stable US equity universe with a benchmark, multiple listing networks, active opens and at least two stocks per sector used in peer comparisons. Verify each contract ID, ticker, asset class, currency and units with IBKR. The worker only supports exact ticker matches. Omit instruments requiring a mapping it cannot verify.
 3. Add non-secret settings to the worker's environment in the local Compose override. Keep the vault bootstrap file unchanged. The example shows the syntax. Replace the contracts and date with the verified universe and a future start date.
 
@@ -37,7 +37,7 @@ Changing the contract set or order, benchmark, sectors, account, profile, store,
 - Field 6509 must indicate real-time data. Delayed, frozen, incomplete, missing and wrong-symbol updates cannot supply an eligible quote. Bid, ask and last each have an independent clock. The oldest timestamp determines quote age. The dashboard marks data stale after five seconds. The strategy requires a two-sided quote at most two seconds old.
 - Source time is the IBKR update timestamp, in UTC milliseconds. It is a market-data update time and cannot establish exchange execution sequencing. The archive also records local receipt time. Only regular-session updates form bars. Early closes and daylight saving use the XNYS calendar. Gaps longer than five seconds, incomplete volume and resets invalidate affected minutes. A missing minute is never filled with an invented price.
 - OHLC and VWAP are estimates from sampled trades. The worker weights each last price by the observed increase in cumulative volume. Aggregating these values is a proxy for true trade VWAP. It can miss trades, redistribute volume between minute boundaries or differ from consolidated history. The mapping must pass measured comparisons before consideration for paper use.
-- PostgreSQL stores normalized closed minutes for the scanner. A separate bounded queue writes allowlisted raw events as compressed immutable Parquet under `market-data/ibkr/smd/`. The publisher verifies the shared drive and reserves capacity with the same exclusive lock used for history downloads. It publishes `manifests/ibkr/` last and records the digest in PostgreSQL. A lost drive or saturated queue leaves an evidence gap. Reconnecting never backfills the original recording from historical bars.
+- PostgreSQL stores normalized closed minutes for the scanner. A separate bounded queue writes allowlisted raw events as compressed immutable Parquet under `market-data/ibkr/smd/`. The publisher reserves S3 capacity with the same exclusive lock used for history downloads. It publishes `manifests/ibkr/` last and records the digest in PostgreSQL. An unavailable bucket or saturated queue leaves an evidence gap. Reconnecting never backfills the original recording from historical bars.
 
 ## Compare and review
 

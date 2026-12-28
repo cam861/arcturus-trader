@@ -5,11 +5,6 @@ from . import config, db, telemetry
 
 def main():
     command = sys.argv[1]
-    if command == "store":
-        from .history import main as store
-
-        sys.argv.pop(1)
-        return store()
     db.migrate()
     telemetry.configure(command)
     if command == "worker":
@@ -31,7 +26,7 @@ def main():
             **options,
         )
     else:
-        raise SystemExit("Expected web, worker or store")
+        raise SystemExit("Expected web or worker")
 
 
 if __name__ == "__main__":

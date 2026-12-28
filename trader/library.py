@@ -1,4 +1,4 @@
-"""Searchable tickers and downloaded coverage. PostgreSQL indexes what the shared drive holds."""
+"""Searchable tickers and downloaded coverage. PostgreSQL indexes the configured S3 prefix."""
 
 import time
 

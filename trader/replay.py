@@ -22,8 +22,8 @@ def trigger(rows, session):
     return "no signal", None
 
 
-def coverage(root, store_id, job, recorded):
-    pinned, tables = history.verified_tables(root, store_id, job["manifest"])
+def coverage(job, recorded, *, reader):
+    pinned, tables = history.verified_tables(job["manifest"], reader=reader)
     dataset = pinned["dataset"]
     if dataset["adjusted"] or dataset["timespan"] != "minute" or dataset["symbol"] != job["symbol"]:
         raise history.HistoryError("Replay requires unadjusted minute history for this symbol.")

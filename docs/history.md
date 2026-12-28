@@ -2,65 +2,46 @@
 
 Confirm that your existing subscription permits the requested historical US stock bars, local retention and private export. For paper UAT use the `Massive` item and field `massive_key` in the configured 1Password vault. Live observation uses `Arcturus Trader Live Providers/massive_key` in its own vault. The worker uses Bearer authentication over TLS to `api.massive.com`. No plan changes, paid quotes or purchase calls are supported.
 
-## Cloudflare R2 for paper
+## S3 storage
 
-Use the optional [R2 overlay](../compose.r2.yaml) for paper history, manifests and IBKR recordings. Confirm that provider terms allow private cloud storage. PostgreSQL still holds the journal and library index. Keep one publishing deployment per bucket prefix. Leave local drive mounts out of this setup.
+Arcturus uses one S3 API for market history, manifests and IBKR recordings. PostgreSQL holds the journal and a rebuildable data index. Confirm that your licence covers storage in the selected location. Use one writer per bucket and profile. Paper keys start with `arcturus/paper/`, live keys with `arcturus/live/`.
 
-1. In the paper 1Password vault, add an item named `Cloudflare`. Set `bucket`, `s3-api` (the HTTPS R2 S3 endpoint with or without the bucket path), `access-key` and `secret-access-key`. Use an Object Read & Write key scoped to this private bucket. No Cloudflare account API token is needed.
-2. Add `COMPOSE_FILE=compose.yaml:compose.r2.yaml` and `R2_STORE_ID=<uuid>` to your private project `.env` on Linux or macOS. Include `compose.override.yaml` in the file list if needed for the gateway. For a new store generate a UUID with `uuidgen` and record it with the bucket identity. For an existing store reuse its UUID and skip initialization.
-3. For a first registration only, start the memory-backed secret mounts and bootstrap, then register the empty `arcturus/paper/` prefix. The worker refuses existing objects. Do this before starting the worker, especially with a static worker IP.
+### Local development with RustFS
 
-```sh
-docker compose config -q
-docker compose build bootstrap web
-docker compose up -d mounts
-docker compose run --rm --no-deps bootstrap
-docker compose run --rm --no-deps --entrypoint sh worker -ec 'python -m trader store init-r2 --store-id "$STORE_ID"'
-```
-
-4. Start or reconnect with `docker compose up -d`. Check for **Cloudflare R2 verified** in Market Data. The worker verifies the UUID marker before use. A mismatch or missing marker blocks storage. Never recreate a missing marker on an existing dataset.
-
-Only the worker receives long-lived R2 keys from bootstrap. It rotates a 15-minute read-only credential for the web service through a shared memory-backed volume. This credential can read objects under the paper prefix. Each write uses a conditional create and read-back verification. The worker tracks object bytes and reconciles usage by listing the prefix every 15 minutes. The 350 GB warning and 450 GB routine limit apply to the prefix. Physical drive free space applies only to local storage. Cloudflare storage and operation charges can apply.
-
-Long R2 downloads list existing session manifests in pages to skip missing files. For large libraries the worker limits the scan and falls back to direct checks. It verifies existing sessions and transfers up to 20 independent sessions concurrently. Each session manifest follows its verified Parquet file. An interrupted batch can safely resume from the verified sessions. CSV exports verify partitions concurrently and preserve trading-day order.
-
-## Register the local data directory once
-
-1. Verify the external drive's volume UUID against your host records with `diskutil info /Volumes/Arcturus` on macOS or `lsblk -f` and `findmnt` on Linux. Confirm the intended drive is mounted before creating an empty directory on it. Docker Desktop must have permission to share this directory. The worker runs as UID and GID 10001. On Linux grant that identity read and write access to the dedicated directory only.
-2. Generate a separate store UUID with `uuidgen`. Keep the volume identity and store UUID in your host records. The application validates the store marker on every use. Docker bind mounts do not expose the host volume UUID, so repeat the host check after moving or reconnecting the drive.
-3. Create a local, Git-ignored `compose.override.yaml` at the repository root. Replace both `STORE_ID` values with the same generated UUID and adjust both source paths. Keep `.env` unchanged.
-
-```yaml
-services:
-  worker:
-    environment:
-      STORE_ID: "replace-with-store-uuid"
-    volumes:
-      - type: bind
-        source: /Volumes/Arcturus/ArcturusData
-        target: /data
-        bind:
-          create_host_path: false
-  web:
-    environment:
-      STORE_ID: "replace-with-store-uuid"
-    volumes:
-      - type: bind
-        source: /Volumes/Arcturus/ArcturusData
-        target: /data
-        read_only: true
-        bind:
-          create_host_path: false
-```
-
-After building the application and configuring 1Password, replace `UUID` below with the generated store UUID. Registration refuses nonempty directories and never creates missing paths.
+1. Pick an existing, dedicated directory on a persistent disk. Give RustFS (UID and GID 10001) write access. Check the drive is mounted and shared with Docker Desktop if applicable. Keep this directory outside the repository. RustFS owns the on-disk format.
+2. Keep the [vault bootstrap settings](../README.md#quick-start-on-the-docker-host) for the application's other secrets. In the private, owner-only `.env`, set `RUSTFS_DATA_PATH` to the absolute directory path, and set `S3_ACCESS_KEY` and `S3_SECRET` to unique values. Generate each with `openssl rand -hex 16` and `openssl rand -hex 32` respectively. Keep the same pair across restarts. Use dedicated development credentials. Optionally set `S3_BUCKET` (default `arcturus-paper`).
+3. Run these commands at the repository root. To include the gateway, append `-f compose.override.yaml` after the local file on each command.
 
 ```sh
-docker compose run --rm worker store init /data --store-id UUID
-docker compose up -d
+docker compose -f compose.yaml -f compose.local.yaml config -q
+docker compose -f compose.yaml -f compose.local.yaml up -d --build
 ```
 
-For an existing registered store, verify its identity and skip registration. Include the override explicitly when specifying Compose files with `-f`. To run without a drive, omit the override using `docker compose -f compose.yaml up -d`. Downloads and exports remain unavailable until the configured drive returns. Never move the marker alone or copy it to a replacement drive.
+The [local overlay](../compose.local.yaml) starts RustFS privately at `http://rustfs:9000` and initializes the bucket if missing. Only RustFS mounts the directory. The application accesses objects through S3. No RustFS host ports are published. Compose supplies the local keys as secrets. For shorter commands on Linux and macOS set `COMPOSE_FILE=compose.yaml:compose.local.yaml` in `.env`, adding your gateway override when needed. The local project uses its own PostgreSQL volume. Use the same Compose files to stop and restart it.
+
+### Hosted S3 or Cloudflare R2
+
+Use an existing private bucket. In the selected 1Password vault, create an item named `S3` or set `S3_ITEM` to another item title. Configure these fields.
+
+| Field | Value |
+| --- | --- |
+| `endpoint` | HTTPS S3 API endpoint, for example `https://s3.ap-southeast-2.amazonaws.com` |
+| `bucket` | Bucket name |
+| `access_key` | S3 access key ID |
+| `secret` | S3 secret access key |
+| `region` | Optional signing region, defaults to `us-east-1`. The environment setting `S3_REGION` takes precedence. |
+
+Use a scoped key with bucket health and listing permissions and object read and write access. Require S3 Signature V4, path-style requests and conditional creation with `If-None-Match: *`. Use a dedicated live vault and bucket for live observation. Start with `docker compose up -d --build` using the base file and any required gateway override.
+
+For the existing R2 setup set `S3_ITEM=Cloudflare` and `S3_REGION=auto` in `.env`. Remove `compose.r2.yaml` from your Compose file list and remove `R2_STORE_ID`. Bootstrap accepts the existing `s3-api`, `access-key` and `secret-access-key` labels. Keep the same bucket. Existing objects and manifest IDs remain usable. The old marker is ignored and can stay in place.
+
+### Verification and changes
+
+Check **Market Data → Shared storage** for **S3 storage verified**. The worker verifies access to the bucket and indexes its manifests. The web service can request only historical range manifests and partitions through a private read-only worker socket. It receives no bucket credentials. Keep the worker running for exports and replay.
+
+For an optional integration check run `docker compose exec -T worker python - < ops/check_storage.py` with the same Compose file selection. The check uses synthetic bars, a unique temporary prefix and no provider calls. It requires delete permission for its own test objects. It checks conflict protection, reuse, indexing and CSV export, then removes those objects.
+
+Changing the endpoint or bucket selects a different dataset and changes the feed mapping. Use separate Compose projects and journals for independent stores. Restart bootstrap and both app services after configuration changes. To bring an old filesystem dataset into S3, copy and verify its data and manifest keys under the correct profile prefix before switching. No automatic migration is performed.
 
 ## Check real acquisition
 
@@ -81,8 +62,8 @@ Split-adjusted sessions keep the adjustment that applied when they were download
 
 ## Storage and recovery
 
-For local storage, the worker takes an exclusive advisory lock on the marker to check capacity for the whole request, then again for each batch of up to 20 sessions. It never holds the lock while contacting Massive, so the live recorder can keep writing. Keep other writers off this directory unless they use the same protocol. The current worker serializes acquisitions, with no automatic cleanup or research project migration. Shared capacity includes staged files and other files in the registered tree. Usage warns at 350 GB, routine reservations stop at 450 GB of the 500 GB allocation, and the filesystem must retain 20 GB free. Use a filesystem that supports advisory locking, hard links and directory sync.
+The database elects a single worker. Within that worker, downloads and recording batches share a reservation lock. The worker lists manifests for long requests and transfers up to 20 sessions in parallel. Each write is conditional and verified by reading it back. The worker tracks stored bytes and reconciles usage every 15 minutes. Usage warns at 350 GB and routine reservations stop at 450 GB of the 500 GB allocation. Monitor the underlying disk separately for RustFS.
 
 Session keys include provider, schema, symbol, bar interval and adjustment policy. Compressed Parquet files under `market-data/massive/` use their SHA-256 digest as the revision. Session manifests publish after verification. A final range manifest under `manifests/massive/ranges/` pins the ordered sessions and missing dates. CSV exports check that manifest and each referenced partition before sending data. Keep exports private.
 
-After a failed request, verify the volume and rerun the range. Already published sessions are reusable. Investigate checksum mismatches and restore verified files from backup before retrying. Interrupted writes may leave unreferenced files that count toward capacity. This release has no automatic deletion, provider correction refresh or second publisher.
+After a failed request, check bucket access and rerun the range. Already published sessions are reusable. Investigate checksum mismatches and restore verified files from backup before retrying. Interrupted writes may leave unreferenced files that count toward capacity. This release has no automatic deletion, provider correction refresh or second publisher.

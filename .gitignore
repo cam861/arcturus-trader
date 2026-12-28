@@ -18,6 +18,7 @@ data/
 .DS_Store
 compose.override.yaml
 compose.local*.yaml
+!compose.local.yaml
 tls/
 /clientportal.gw/
 /clientportal.gw.zip

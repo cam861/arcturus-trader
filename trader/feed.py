@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 from . import config, db, feed_stream, history, qualification, strategy
 from .broker import BrokerError
 from .qualification import baseline
-from .storage import HistoryError, open_store
+from .storage import HistoryError, Store
 
 __all__ = ["SCHEMA", "bars", "baseline", "qualify", "report", "run", "snapshot", "symbols"]
 
@@ -85,7 +85,7 @@ def _plan():
         "profile": config.PROFILE,
         "sectors": os.getenv("SECTORS", ""),
         "benchmark": os.getenv("BENCHMARK", "SPY"),
-        "store": config.STORE_ID,
+        "store": Store().identity,
         "thresholds": qualification.THRESHOLDS,
         "reference": qualification.REFERENCE,
         "contracts": contracts,
@@ -252,7 +252,7 @@ def _incident(conn, mapping, reason):
 
 def _archive(mapping, stamp, rows):
     """One immutable raw Parquet revision per closed minute batch."""
-    destination = open_store(config.ROOT, config.STORE_ID)
+    destination = Store()
     output = io.BytesIO()
     packets = [event for _, minute in rows for event in minute.events]
     # Preserve sparse updates exactly as received within the field allowlist.
@@ -519,7 +519,7 @@ def qualify(conn):
     symbols = set(plan["contracts"])
     if plan["benchmark"] not in symbols or len(symbols) < 3:
         issues.add("Include a benchmark and at least two other contracts")
-    store = open_store(config.ROOT, config.STORE_ID)
+    store = Store()
     days, closes, vwaps, checked = [], [], [], {}
     for session in sessions:
         for day, close, vwap in _day(conn, store, mapping, plan, session, issues, checked):
@@ -577,7 +577,7 @@ def _monitor(mapping):
         try:
             with db.connect() as conn:
                 report = qualify(conn)
-        except Exception:  # noqa: BLE001 - do not leak drive paths or raw provider data
+        except Exception:  # noqa: BLE001 - do not leak object keys or raw provider data
             report = qualification.blank("Check recording store, reference coverage and checksums.")
         with db.connect() as conn:
             if conn.execute("SELECT mapping FROM feed_state").fetchone()["mapping"] != mapping:
