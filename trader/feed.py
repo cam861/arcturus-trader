@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from psycopg.types.json import Jsonb
 
-from . import config, db, feed_stream, history, qualification, strategy
+from . import config, db, feed_stream, history, qualification, strategy, watchlist
 from .broker import BrokerError
 from .qualification import baseline
 from .storage import HistoryError, Store
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS feed_minutes(
   volume numeric NOT NULL, vwap numeric NOT NULL, complete boolean NOT NULL,
   epoch bigint NOT NULL, archive text, PRIMARY KEY(mapping,symbol,at));
 CREATE INDEX IF NOT EXISTS feed_by_time ON feed_minutes(mapping,at);
+CREATE INDEX IF NOT EXISTS feed_by_symbol_time ON feed_minutes(symbol,at);
 CREATE TABLE IF NOT EXISTS feed_subscriptions(
   sent timestamptz DEFAULT clock_timestamp(), conid text NOT NULL);
 CREATE INDEX IF NOT EXISTS feed_pacing ON feed_subscriptions(sent);
@@ -62,24 +63,26 @@ def _contracts(raw):
         for pair in raw.split(","):
             symbol, _, contract = pair.strip().partition(":")
             if (
-                not re.fullmatch(r"[A-Z][A-Z0-9]{0,9}(?:[.-][A-Z0-9]{1,5})?", symbol)
+                not re.fullmatch(watchlist.SYMBOL, symbol)
                 or not re.fullmatch(r"[1-9][0-9]{0,11}", contract)
                 or symbol in result
                 or contract in result.values()
-                or len(result) >= 85
+                or len(result) >= watchlist.LIMIT
             ):
                 raise ValueError("Configure up to 85 unique SYMBOL:conid pairs.")
             result[symbol] = contract
     return result
 
 
-def _plan():
+def _plan(conn, state):
     start = os.getenv("FEED_START")
     multiplier = os.getenv("FEED_VOLUME_MULTIPLIER", "1")
     if multiplier not in ("1", "100"):
         raise ValueError("Set the verified IBKR volume multiplier to 1 or 100.")
-    contracts = symbols()
+    contracts = watchlist.active(conn)
     return {
+        "account": state["account_digest"],
+        **({"revision": state["watch_revision"]} if state["watch_revision"] else {}),
         "version": "ibkr-smd-7762-v1",
         "strategy": strategy.VERSION,
         "profile": config.PROFILE,
@@ -105,16 +108,48 @@ def _freeze(conn, plan):
     return mapping
 
 
-def bars(conn, symbol: str, session: date):
+def bars(conn, symbol: str, session: date, mapping: str):
     bounds = qualification.window(session)
     if not bounds:
         return []
     return conn.execute(
         """
         SELECT at,op AS open,hi AS high,lo AS low,cl AS close,volume,vwap,complete,archive,epoch
-        FROM feed_minutes WHERE mapping=(SELECT mapping FROM feed_state)
+        FROM feed_minutes WHERE mapping=%s
         AND symbol=%s AND at >= %s AND at < %s ORDER BY at""",
-        (symbol, *bounds),
+        (mapping, symbol, *bounds),
+    ).fetchall()
+
+
+# Only the UI may span watchlist revisions. Evidence and signals stay on a frozen plan.
+_CHART = """
+    SELECT DISTINCT ON (m.symbol, m.at) m.*
+    FROM feed_minutes m JOIN feed_plans p USING(mapping)
+    JOIN watchlist w ON w.symbol=m.symbol
+    CROSS JOIN (SELECT definition FROM feed_state JOIN feed_plans USING(mapping)) current_plan
+    WHERE m.at >= %(start)s AND m.at < %(end)s
+      AND p.definition->'contracts'->>m.symbol=w.conid
+      AND p.definition->'account'=current_plan.definition->'account'
+      AND p.definition->'profile'=current_plan.definition->'profile'
+      AND p.definition->'store'=current_plan.definition->'store'
+      AND p.definition->'version'=current_plan.definition->'version'
+      AND p.definition->'multiplier'=current_plan.definition->'multiplier'
+      AND p.definition->'units_confirmed'=current_plan.definition->'units_confirmed'
+"""
+_CHART_ORDER = " ORDER BY m.symbol, m.at, m.complete DESC, p.frozen DESC, m.mapping"
+
+
+def chart_bars(conn, symbol, conid, session):
+    bounds = qualification.window(session)
+    if not bounds:
+        return []
+    return conn.execute(
+        """SELECT at,op AS open,hi AS high,lo AS low,cl AS close,volume,vwap,complete FROM ("""
+        + _CHART
+        + " AND m.symbol=%(symbol)s AND w.conid=%(conid)s"
+        + _CHART_ORDER
+        + ") AS bars ORDER BY at",
+        {"start": bounds[0], "end": bounds[1], "symbol": symbol, "conid": conid},
     ).fetchall()
 
 
@@ -130,8 +165,12 @@ def _display(conn, state, now):
             for r in conn.execute(
                 """
             SELECT symbol, count(*) AS covered, sum(volume*vwap)/nullif(sum(volume),0) AS vwap
-            FROM feed_minutes WHERE mapping=%s AND at >=%s AND at <%s AND complete GROUP BY symbol""",
-                (state["mapping"], *bounds),
+            FROM ("""
+                + _CHART
+                + " AND NOT w.archived AND m.complete"
+                + _CHART_ORDER
+                + ") AS bars GROUP BY symbol",
+                {"start": bounds[0], "end": bounds[1]},
             )
         }
     rows = []
@@ -172,7 +211,7 @@ def report(conn) -> dict:
 def snapshot(conn, *, full_report=False) -> dict:
     state = conn.execute(
         """
-        SELECT f.*, p.definition, c.epoch AS active_epoch, c.broker_status,c.store,
+        SELECT f.*, p.definition, c.epoch AS active_epoch, c.broker_status,c.store,c.watch_revision,
           c.heartbeat>clock_timestamp()-interval '45 seconds' AS healthy,
           CASE WHEN %s THEN r.report ELSE r.summary END AS report,r.at AS reviewed FROM feed_state f
         JOIN feed_plans p USING(mapping) CROSS JOIN control c
@@ -189,7 +228,9 @@ def snapshot(conn, *, full_report=False) -> dict:
             "qualification": qualification.blank("No frozen feed mapping."),
         }
     now = datetime.now(UTC)
-    if state["status"] in ("streaming", "connecting") and (
+    if state["definition"].get("revision", 0) != state["watch_revision"]:
+        state.update(status="waiting", message="Applying watchlist changes.", quotes={})
+    elif state["status"] in ("streaming", "connecting") and (
         state["epoch"] != state["active_epoch"]
         or state["broker_status"] != "connected"
         or not state["healthy"]
@@ -303,6 +344,9 @@ def _persist(conn, mapping, epoch, queue, closed):
     batches = {}
     for symbol, minute in closed:
         if minute.open is None:
+            # Quote-only fragments still belong in the archive, never fabricate an OHLC bar.
+            if minute.events:
+                batches.setdefault(minute.at, []).append((symbol, minute))
             continue
         inserted = conn.execute(
             """
@@ -347,14 +391,34 @@ def _connected(state):
     return timedelta(0) <= datetime.now(UTC) - synced < timedelta(seconds=90)
 
 
+def _subscriptions(books, pending, plan, broker, closed):
+    """Keep existing books and their in-progress bars on the same WebSocket."""
+    contracts = plan["contracts"]
+    cancel = []
+    for conid, book in list(books.items()):
+        if contracts.get(book.symbol) == conid:
+            continue
+        if book.symbol not in pending:
+            cancel.append(conid)
+        if book.current:
+            book.current.complete = False
+            closed.append(book.close())
+        del books[conid]
+    waiting = {}
+    for symbol, conid in contracts.items():
+        if conid not in books:
+            books[conid] = feed_stream.Book(symbol, conid, plan["multiplier"])
+            waiting[symbol] = conid
+        elif symbol in pending:
+            waiting[symbol] = conid
+    return cancel, _ordered(waiting, broker)
+
+
 def _listen(conn, mapping, plan, state, queue):
     epoch = state["epoch"]
     contracts = plan["contracts"]
-    books = {
-        conid: feed_stream.Book(symbol, conid, plan["multiplier"])
-        for symbol, conid in contracts.items()
-    }
-    pending = _ordered(contracts, state["broker"])
+    books = {}
+    _, pending = _subscriptions(books, [], plan, state["broker"], [])
     _state(
         conn, mapping, epoch, "connecting", "Connecting to the authenticated Client Portal stream."
     )
@@ -371,6 +435,8 @@ def _listen(conn, mapping, plan, state, queue):
             now = datetime.now(UTC)
             if tick >= next_check:
                 state = db.control(conn)
+                if state["watch_revision"] != plan.get("revision", 0):
+                    state = db.control(conn, lock=True)
                 if state["epoch"] != epoch or not _connected(state):
                     _state(
                         conn, mapping, epoch, "waiting", "Waiting for a verified IBKR connection."
@@ -378,6 +444,18 @@ def _listen(conn, mapping, plan, state, queue):
                     _incident(conn, mapping, "Broker session disconnected or superseded.")
                     conn.commit()
                     return
+                if state["watch_revision"] != plan.get("revision", 0):
+                    plan = _plan(conn, state)
+                    contracts = plan["contracts"]
+                    cancel, pending = _subscriptions(books, pending, plan, state["broker"], closed)
+                    _persist(conn, mapping, epoch, queue, closed)
+                    closed.clear()
+                    for conid in cancel:
+                        socket.send(feed_stream.unsubscribe(conid))
+                    if not books:
+                        return
+                    mapping = _freeze(conn, plan)
+                    last_market_data = tick
                 if now.astimezone(history.NY).date() != day:
                     day = now.astimezone(history.NY).date()
                     window = qualification.window(day)
@@ -418,7 +496,7 @@ def _listen(conn, mapping, plan, state, queue):
             if not topic.startswith("smd+"):
                 continue
             book = books.get(topic[4:])
-            if book is None:
+            if book is None or book.symbol in pending:
                 continue
             minute = book.update(packet, datetime.now(UTC), window)
             if book.at is not None:
@@ -454,7 +532,7 @@ def _day(conn, store, mapping, plan, session, issues, checked):
     if disruption:
         issues.add("Interrupted subscription or recording")
     for symbol in plan["contracts"]:
-        live = bars(conn, symbol, session)
+        live = bars(conn, symbol, session, mapping)
         conn.commit()
         try:
             revision, ref = qualification.reference(store, symbol, session)
@@ -572,16 +650,25 @@ def _summary(report):
     return {**summary, "days": small, "total_symbol_days": len(report["days"])}
 
 
-def _monitor(mapping):
+def _monitor():
+    reviewed = None
+    next_review = 0
     while True:
+        time.sleep(5)
+        mapping = None
         try:
             with db.connect() as conn:
+                mapping = conn.execute("SELECT mapping FROM feed_state").fetchone()["mapping"]
+                if mapping == reviewed and time.monotonic() < next_review:
+                    continue
                 report = qualify(conn)
         except Exception:  # noqa: BLE001 - do not leak object keys or raw provider data
+            if not mapping:
+                continue
             report = qualification.blank("Check recording store, reference coverage and checksums.")
         with db.connect() as conn:
             if conn.execute("SELECT mapping FROM feed_state").fetchone()["mapping"] != mapping:
-                return
+                continue
             latest = conn.execute(
                 "SELECT at,report FROM feed_reviews WHERE mapping=%s ORDER BY at DESC LIMIT 1",
                 (mapping,),
@@ -596,7 +683,8 @@ def _monitor(mapping):
                     "INSERT INTO feed_reviews(mapping,report,summary) VALUES(%s,%s,%s)",
                     (mapping, Jsonb(report), Jsonb(_summary(report))),
                 )
-        time.sleep(600)
+        reviewed = mapping
+        next_review = time.monotonic() + 600
 
 
 def run():
@@ -605,8 +693,8 @@ def run():
         if not conn.execute("SELECT pg_try_advisory_lock(8104) AS owned").fetchone()["owned"]:
             raise RuntimeError("Another market data worker is active")
         try:
-            plan = _plan()
-            plan["account"] = db.control(conn).get("account_digest")
+            watchlist.seed(conn, symbols())
+            plan = _plan(conn, db.control(conn))
         except (ValueError, HistoryError):
             mapping = _freeze(conn, {"contracts": {}, "error": True})
             _state(
@@ -614,24 +702,29 @@ def run():
             )
             return
         mapping = _freeze(conn, plan)
-        if not plan["contracts"]:
-            _state(conn, mapping, 0, "disabled", "Configure FEED_CONIDS on the worker.")
-            return
         _state(conn, mapping, 0, "waiting", "Waiting for a verified IBKR connection.")
         conn.commit()
         queue = Queue(maxsize=8)
         Thread(target=_recorder, args=(queue,), daemon=True).start()
-        Thread(target=_monitor, args=(mapping,), daemon=True).start()
+        Thread(target=_monitor, daemon=True).start()
         while True:
             state = db.control(conn)
+            if state["watch_revision"] != plan.get("revision", 0):
+                state = db.control(conn, lock=True)
+                plan = _plan(conn, state)
+                mapping = _freeze(conn, plan)
+                _state(conn, mapping, 0, "waiting", "Waiting for a verified IBKR connection.")
+            if not plan["contracts"]:
+                _state(conn, mapping, 0, "disabled", "Add a symbol to start the watchlist.")
             conn.commit()
-            if not _connected(state):
+            if not plan["contracts"] or not _connected(state):
                 time.sleep(2)
                 continue
             try:
                 _listen(conn, mapping, plan, state, queue)
             except Exception as error:  # noqa: BLE001 - isolate the stream and redact provider errors
                 conn.rollback()
+                mapping = conn.execute("SELECT mapping FROM feed_state").fetchone()["mapping"]
                 reason = (
                     str(error)
                     if isinstance(error, BrokerError)

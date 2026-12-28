@@ -2,6 +2,14 @@
 
 The Client Portal Web API provides **sampled market updates**. This implementation records the stream for observation and measures whether it agrees with the unadjusted Massive minute history used by the scanner. A broker login, market data rights and completed evidence are still required. Starting the feed never submits an order.
 
+## Manage the watchlist
+
+Open **Scanner → Add symbol**. Search by company name or exact ticker, select the result and choose **Add to watchlist**. The worker waits for a verified IBKR connection, checks for one matching US stock or ETF in USD, then subscribes subject to pacing and market data permissions. A failed lookup can be retried or removed. New symbols without a configured sector are for observation only.
+
+Select a symbol and choose **Archive** to stop its subscription. The worker saves its partial minute when available and keeps the other subscriptions open. Under **Archived**, select a symbol and a New York date to inspect past bars. **Restore** resumes observation without filling the gap. No container restart is needed. Watchlist edits are locked during a paper run or while strategy exposure remains.
+
+PostgreSQL stores watchlist membership and minute bars. The worker writes sampled updates to Parquet in S3 or local RustFS. Chart history and coverage span compatible revisions for the same contract, account, storage location and units. Each active list change creates a separate feed plan for qualification and strategy checks. A change during a frozen experiment interrupts that evaluation. The chart can show earlier bars that are ineligible for the new plan.
+
 ## Before collecting evidence
 
 1. Confirm streaming subscriptions, paper sharing, private recording and analysis rights. Complete the [gateway setup](ibkr.md) and [S3 setup](history.md). Disable execution during observation. Keep the operator's computer awake and its clock synchronized.
@@ -21,7 +29,7 @@ services:
 
 | Setting | Effect |
 |---|---|
-| `FEED_CONIDS` | Comma-separated symbol and contract pairs. Empty disables the stream. Repeated symbols, repeated IDs and more than 85 contracts are rejected. |
+| `FEED_CONIDS` | Initial symbol and contract pairs for an empty watchlist. After import, use the scanner to manage the list. Archived entries stay archived on restart. Up to 85 active symbols, with unique tickers and contract IDs. |
 | `FEED_START` | First date eligible for the frozen 20 full XNYS sessions. Empty permits observation without qualification. The mapping must exist in the journal before the first open. |
 | `FEED_VOLUME_MULTIPLIER` | Set to 1 for cumulative shares or 100 for confirmed 100-share lots in IBKR field 7762. Omission leaves the units unconfirmed and blocks qualification. |
 | `BENCHMARK` | Primary market benchmark, default SPY. Include this symbol in the contracts. |

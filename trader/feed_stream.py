@@ -53,6 +53,12 @@ def subscribe(conid):
     return "smd+" + conid + "+" + json.dumps({"fields": FIELDS}, separators=(",", ":"))
 
 
+def unsubscribe(conid):
+    if not re.fullmatch(r"[1-9][0-9]{0,11}", conid):
+        raise BrokerError("Invalid IBKR contract ID.")
+    return f"umd+{conid}+{{}}"
+
+
 def realtime(code):
     # The first character identifies real-time, delayed, frozen or no subscription.
     return isinstance(code, str) and bool(re.fullmatch(r"R[PBpvd]*", code))

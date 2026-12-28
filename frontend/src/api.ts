@@ -87,6 +87,13 @@ export interface Ticker {
   type: string;
 }
 export interface State {
+  watchlist: {
+    symbol: string;
+    name: string | null;
+    conid: string | null;
+    archived: boolean;
+    error: string | null;
+  }[];
   run: PaperRun;
   feed: Feed;
   usage: Usage;
@@ -115,10 +122,12 @@ export interface State {
 }
 
 type Payload =
+  | { symbol: string; archive: boolean }
   | (HistoryInput & { rights_confirmed: true })
   | { mapping: string }
   | { confirmation: string };
 export type Command =
+  | "watchlist"
   | "start"
   | "flatten"
   | "connect"
@@ -136,6 +145,7 @@ export type Controls = {
   run: (command: Command, body?: Payload) => Promise<void>;
 };
 const confirmation: Record<Command, string> = {
+  watchlist: "Watchlist updated.",
   start: "Paper start acknowledged. Check run status and entry restrictions.",
   flatten: "Flatten requested. Check IBKR for remaining positions and orders.",
   stop: "Stop acknowledged. Verify working orders and remaining exposure in IBKR.",

@@ -244,7 +244,11 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
               />
             )}
             {page === "scanner" && (
-              <Scanner state={state} stale={unavailable || !!stale} />
+              <Scanner
+                state={state}
+                controls={{ ...controls, disabled: controls.disabled || slow }}
+                stale={unavailable || !!stale}
+              />
             )}
           </Suspense>
           {page === "overview" && (

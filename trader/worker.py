@@ -20,6 +20,7 @@ from . import (
     paper,
     reader,
     strategy,
+    watchlist,
 )
 from .telemetry import operation
 
@@ -147,6 +148,7 @@ def broker_loop():
             (history_loop, (key,)),
             (library.ticker_loop, (key,)),
             (feed.run, ()),
+            (watchlist.resolve_pending, ()),
             (engine.run, ()),
             (engine.simulate, ()),
             (alerts.run, ()),
