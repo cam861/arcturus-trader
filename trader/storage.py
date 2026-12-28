@@ -9,6 +9,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
+from . import config
+
 MARKER = ".arcturus-store"
 GB = 1_000_000_000
 LIMIT = 500 * GB
@@ -132,6 +134,21 @@ class Store:
             _directory(path)
         return path / relative.name
 
+    @staticmethod
+    def candidates(keys):
+        return keys
+
+    @staticmethod
+    def map_sessions(operation, items):
+        return list(map(operation, items))
+
+    def ranges(self):
+        return sorted(path.stem for path in (self.root / "manifests/massive/ranges").glob("*.json"))
+
+    def stamp(self, key):
+        info = self._path(key).lstat()
+        return info.st_ino, info.st_ctime_ns, info.st_size
+
     def read(self, key: str, maximum: int) -> bytes:
         path = self._path(key)
         info = path.lstat()
@@ -168,6 +185,14 @@ class Store:
         self.remaining -= cost
 
 
+def open_store(root, store_id):
+    if config.R2_ROLE:
+        from .r2 import R2Store
+
+        return R2Store(store_id)
+    return Store(root, store_id)
+
+
 def status(root: Path, store_id: str) -> dict:
     result = {
         "ready": False,
@@ -177,7 +202,20 @@ def status(root: Path, store_id: str) -> dict:
         "routine_limit_bytes": ROUTINE_LIMIT,
     }
     try:
-        store = Store(root, store_id)
+        store = open_store(root, store_id)
+        if config.R2_ROLE:
+            store.refresh_reader()
+            used = store.usage()
+            result.update(used_bytes=used)
+            if used >= ROUTINE_LIMIT:
+                raise HistoryError("Shared data reached the 450 GB routine limit.")
+            result.update(
+                ready=True,
+                message="Cloudflare R2 above 350 GB."
+                if used >= 350 * GB
+                else "Cloudflare R2 verified.",
+            )
+            return result
         used = _usage(root)
         free = shutil.disk_usage(root).free
         store.verify()

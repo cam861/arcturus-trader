@@ -103,6 +103,18 @@ def provision(prefix, live):
         print("Created", title)
 
 
+def r2_settings(live):
+    if live:
+        raise SystemExit("The Cloudflare storage overlay is for paper only.")
+    fields = {}
+    for name in ("bucket", "s3-api", "access-key", "secret-access-key"):
+        value = read_field("Cloudflare", name)
+        if not value:
+            raise SystemExit(f"Missing Cloudflare/{name}")
+        fields[name] = value
+    return json.dumps(fields)
+
+
 def bootstrap(prefix, live):
     values = read_providers(prefix, live)
     for name, allowed in {
@@ -117,6 +129,8 @@ def bootstrap(prefix, live):
     for switch, key in (("AI_ENABLED", "openai_key"), ("ALERTS_ENABLED", "alert_webhook")):
         if not live and os.getenv(switch) == "enabled":
             values[key] = read_field(f"{prefix} AI", key)
+    if os.getenv("R2_ENABLED") == "1":
+        values["r2"] = r2_settings(live)
     distribute(values)
 
 
@@ -128,7 +142,7 @@ def distribute(values):
         (
             "worker",
             10001,
-            ["db_password", "ibkr_account", "massive_key", "openai_key", "alert_webhook"],
+            ["db_password", "ibkr_account", "massive_key", "openai_key", "alert_webhook", "r2"],
         ),
     ]:
         for field in fields:

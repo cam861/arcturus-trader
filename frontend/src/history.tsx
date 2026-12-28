@@ -29,12 +29,17 @@ function yearsBefore(day: string, years: number) {
 }
 // Massive's first published US equity session.
 const EARLIEST = "2003-09-10";
-function gb(bytes: number | null) {
-  return bytes == null
-    ? "—"
-    : (bytes / 1e9).toLocaleString("en-US", { maximumFractionDigits: 2 }) +
-        " GB";
+function formatBytes(bytes: number) {
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let unit = 0;
+  while (bytes >= 1000 && unit < units.length - 1) {
+    bytes /= 1000;
+    unit++;
+  }
+  const value = bytes.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  return `${value} ${units[unit]}`;
 }
+
 function Store({ store }: { store: State["store"] }) {
   return (
     <Card className="gap-4 p-5 shadow-none">
@@ -61,12 +66,14 @@ function Store({ store }: { store: State["store"] }) {
                 ["Routine limit", store.routine_limit_bytes],
                 ["Drive free", store.free_bytes],
               ] as const
-            ).map(([title, n]) => (
-              <div key={title} className="flex justify-between py-2">
-                <dt className="text-muted-foreground">{title}</dt>
-                <dd className="font-mono">{gb(n)}</dd>
-              </div>
-            ))}
+            ).map(([title, n]) =>
+              n == null ? null : (
+                <div key={title} className="flex justify-between py-2">
+                  <dt className="text-muted-foreground">{title}</dt>
+                  <dd className="font-mono">{formatBytes(n)}</dd>
+                </div>
+              ),
+            )}
           </dl>
         </>
       )}

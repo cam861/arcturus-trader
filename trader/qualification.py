@@ -7,7 +7,7 @@ from functools import lru_cache
 from math import ceil
 
 from . import config, history
-from .storage import HistoryError, Store
+from .storage import HistoryError, Store, open_store
 
 REQUIRED = 20
 THRESHOLDS = {
@@ -71,7 +71,7 @@ def contiguous(rows, opened, minutes: int) -> bool:
 @lru_cache(maxsize=1800)
 def _volume_curve(root, store_id, symbol, session, revision, stamp):
     """Cache only verified volume prefixes. A changed object invalidates the key."""
-    digest, rows = reference(Store(root, store_id), symbol, session)
+    digest, rows = reference(open_store(root, store_id), symbol, session)
     if digest != revision:
         raise HistoryError("Reference revision changed during baseline read.")
     opened, _ = window(session)
@@ -93,7 +93,7 @@ def baseline(symbol: str, session: date, minutes: int) -> dict:
     if not 1 <= minutes <= 390:
         raise ValueError("Invalid regular session offset")
     try:
-        store = Store(config.ROOT, config.STORE_ID)
+        store = open_store(config.ROOT, config.STORE_ID)
         prior = history._sessions(session - timedelta(days=50), session - timedelta(days=1))
         for day in prior[-20:]:
             when = date.fromisoformat(day)
@@ -105,14 +105,14 @@ def baseline(symbol: str, session: date, minutes: int) -> dict:
                 digest = entry["sha256"]
                 if not history.DIGEST.fullmatch(digest) or entry["date"] != day:
                     raise HistoryError("Invalid historical revision.")
-                info = store._path(history._part("minute", day, digest)).lstat()
+                stamp = store.stamp(history._part("minute", day, digest))
                 curve = _volume_curve(
                     config.ROOT,
                     config.STORE_ID,
                     symbol,
                     when,
                     digest,
-                    (info.st_ino, info.st_ctime_ns, info.st_size),
+                    stamp,
                 )
             except FileNotFoundError:
                 continue

@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
-from .storage import HistoryError, Store, register, status
+from .storage import HistoryError, Store, open_store, register, status
 
 __all__ = [
     "HistoryError",
@@ -318,24 +318,34 @@ def _windows(client, dataset: dict, groups: list[list[str]]) -> Iterator[tuple[l
 
 
 def _held(store: Store, dataset: dict, sessions: list[str]) -> dict:
-    """Verified sessions already on the drive. Published files never change, so no lock."""
-    parts = {}
-    for day in sessions:
+    """Check only possible hits, verifying both metadata and data before reuse."""
+    keys = {_coverage(dataset, day): day for day in sessions}
+
+    def verify(key):
         try:
-            raw = store.read(_coverage(dataset, day), MAX_MANIFEST)
+            raw = store.read(key, MAX_MANIFEST)
         except FileNotFoundError:
-            continue
+            return None
         entry = json.loads(raw)
-        if entry["date"] != day:
+        if entry["date"] != keys[key]:
             raise HistoryError("Invalid session manifest.")
         _load(store, dataset, entry)
-        parts[day] = entry
-    return parts
+        return entry
+
+    entries = store.map_sessions(verify, store.candidates(keys))
+    return {entry["date"]: entry for entry in entries if entry is not None}
 
 
 def _acquire(
     store: Store, dataset: dict, key: str, sessions: list[str], progress: Callable[[int, int], None]
 ) -> tuple[dict, int]:
+    def publish(item):
+        entry, data = item
+        day = entry["date"]
+        # Publish coverage only after the corresponding Parquet data verifies.
+        store.publish(_part(dataset["timespan"], day, entry["sha256"]), data)
+        store.publish(_coverage(dataset, day), _json(entry))
+
     parts = _held(store, dataset, sessions)
     reused = done = len(parts)
     progress(done, len(sessions))
@@ -358,11 +368,8 @@ def _acquire(
                 size = sum(len(data) + 150_000 for _, data in batch)
                 with store.writer():
                     store.reserve(size, used)
-                    for entry, data in batch:
-                        day = entry["date"]
-                        store.publish(_part(dataset["timespan"], day, entry["sha256"]), data)
-                        store.publish(_coverage(dataset, day), _json(entry))
-                        parts[day] = entry
+                    store.map_sessions(publish, batch)
+                    parts.update((entry["date"], entry) for entry, _ in batch)
                 used += size
                 progress(done + index + len(batch), len(sessions))
             done += len(group)
@@ -399,7 +406,7 @@ def download(
     }
     request = {"dataset": dataset, "start": start.isoformat(), "end": end.isoformat()}
     try:
-        store = Store(root, store_id)
+        store = open_store(root, store_id)
         parts, reused = _acquire(store, dataset, key, sessions, progress)
         manifest = _json(
             {
@@ -529,15 +536,13 @@ def _merge(store: Store, dataset: dict, ranges: list[dict]) -> dict:
 def catalogue(root: Path, store_id: str, manifests: list[str] | None = None) -> list[dict]:
     """Merge pinned ranges into one continuous, exportable entry per ticker and bar type.
 
-    Without manifests, rebuild from every range on the drive. The drive stays the record.
+    Without manifests, rebuild from every range in the configured store.
     """
     try:
-        store = Store(root, store_id)
+        store = open_store(root, store_id)
         rebuild = manifests is None
         if rebuild:
-            manifests = sorted(
-                path.stem for path in (root / "manifests/massive/ranges").glob("*.json")
-            )
+            manifests = store.ranges()
         ranges = {}
         for manifest in manifests:
             try:
@@ -604,9 +609,11 @@ def export_csv(root: Path, store_id: str, manifest: str) -> Iterator[str]:
 def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, list[pa.Table]]:
     """Verify every referenced partition before sending the HTTP response."""
     try:
-        store = Store(root, store_id)
+        store = open_store(root, store_id)
         pinned = _pinned(store, manifest)
-        tables = [_load(store, pinned["dataset"], part) for part in pinned["parts"]]
+        tables = store.map_sessions(
+            lambda part: _load(store, pinned["dataset"], part), pinned["parts"]
+        )
         return pinned, tables
     except HistoryError:
         raise
@@ -626,12 +633,24 @@ def verified_tables(root: Path, store_id: str, manifest: str) -> tuple[dict, lis
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Register a verified, empty shared directory.")
-    parser.add_argument("action", choices=["init"])
-    parser.add_argument("root", type=Path)
+    parser = argparse.ArgumentParser(description="Register an empty data store.")
+    parser.add_argument("action", choices=["init", "init-r2"])
+    parser.add_argument("root", nargs="?", type=Path)
     parser.add_argument("--store-id", required=True)
     args = parser.parse_args()
     try:
+        from . import config
+
+        if args.action == "init-r2":
+            from .r2 import R2Store
+
+            if args.root or config.R2_ROLE != "writer" or config.STORE_ID != args.store_id:
+                parser.error("Use the R2 worker with its configured store UUID.")
+            R2Store(args.store_id, initialize=True)
+            print("Paper R2 store registered.")
+            return
+        if not args.root or config.R2_ROLE:
+            parser.error("Specify a directory for local storage without the R2 overlay.")
         register(args.root, args.store_id)
     except HistoryError as error:
         parser.error(str(error))
