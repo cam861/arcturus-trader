@@ -1,5 +1,10 @@
 name: arcturus-live
 services:
+  ib-gateway:
+    environment:
+      TRADING_MODE: live
+      READ_ONLY_API: "yes"
+    ports: !override ["127.0.0.1:5902:5900"]
   bootstrap:
     environment:
       PROFILE: live

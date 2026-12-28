@@ -1,4 +1,4 @@
-"""Web API subscription supervisor, recording and frozen observation evidence."""
+"""TWS subscription supervisor, recording and frozen observation evidence."""
 
 import hashlib
 import io
@@ -8,7 +8,7 @@ import re
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from queue import Full, Queue
+from queue import Empty, Full, Queue
 from threading import Thread
 
 import pyarrow as pa
@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 from psycopg.types.json import Jsonb
 
 from . import config, db, feed_stream, history, qualification, strategy
-from .broker import BrokerError
+from .broker import BrokerError, gateway
 from .qualification import baseline
 from .storage import HistoryError, Store
 
@@ -80,7 +80,7 @@ def _plan():
         raise ValueError("Set the verified IBKR volume multiplier to 1 or 100.")
     contracts = symbols()
     return {
-        "version": "ibkr-smd-7762-v1",
+        "version": "ibkr-tws-receipt-volume-v1",
         "strategy": strategy.VERSION,
         "profile": config.PROFILE,
         "sectors": os.getenv("SECTORS", ""),
@@ -265,7 +265,7 @@ def _archive(mapping, stamp, rows):
     if len(data) > MAX_ARCHIVE or not packets:
         raise HistoryError("Invalid recording size.")
     day = stamp.astimezone(history.NY).date().isoformat()
-    key = f"market-data/ibkr/smd/date={day}/{digest}.parquet"
+    key = f"market-data/ibkr/tws/date={day}/{digest}.parquet"
     manifest = history._json(
         {
             "sha256": digest,
@@ -356,82 +356,79 @@ def _listen(conn, mapping, plan, state, queue):
     }
     pending = _ordered(contracts, state["broker"])
     _state(
-        conn, mapping, epoch, "connecting", "Connecting to the authenticated Client Portal stream."
+        conn, mapping, epoch, "connecting", "Connecting to the authenticated IB Gateway stream."
     )
     conn.commit()
     next_check = next_subscribe = 0.0
     last_market_data = time.monotonic()
-    next_tickle = time.monotonic() + 45
     closed = []
     day = None
     window = None
-    with feed_stream.stream(config.GATEWAY, config.PIN) as socket:
-        while True:
-            tick = time.monotonic()
-            now = datetime.now(UTC)
-            if tick >= next_check:
-                state = db.control(conn)
-                if state["epoch"] != epoch or not _connected(state):
-                    _state(
-                        conn, mapping, epoch, "waiting", "Waiting for a verified IBKR connection."
-                    )
-                    _incident(conn, mapping, "Broker session disconnected or superseded.")
-                    conn.commit()
-                    return
-                if now.astimezone(history.NY).date() != day:
-                    day = now.astimezone(history.NY).date()
-                    window = qualification.window(day)
-                for book in books.values():
-                    if book.current and now >= book.current.at + timedelta(seconds=63):
-                        closed.append(book.close())
-                quotes = {book.symbol: book.quote() for book in books.values()}
-                ready = sum(row["realtime"] for row in quotes.values())
-                if not window or not window[0] <= now < window[1]:
-                    last_market_data = tick
-                elif tick - last_market_data > 90 and len(pending) < len(books):
-                    raise BrokerError("No current IBKR updates. Verify data entitlements.")
-                message = f"{ready}/{len(books)} real-time contracts verified."
-                if pending:
-                    message += f" {len(pending)} awaiting paced subscription."
-                if not queue.empty():
-                    message += f" {queue.qsize()} recordings pending."
-                _state(conn, mapping, epoch, "streaming", message, quotes)
-                _persist(conn, mapping, epoch, queue, closed)
-                closed.clear()
-                next_check = tick + 0.5
-            if pending and tick >= next_subscribe:
-                conid = contracts[pending[0]]
-                if _paced(conn, conid):
-                    socket.send(feed_stream.subscribe(conid))
-                    pending.pop(0)
-                    next_subscribe = tick + 0.25
-                else:
-                    next_subscribe = tick + 5
-            if tick >= next_tickle:
-                socket.send("tic")
-                next_tickle = tick + 45
-            try:
-                packet = feed_stream.decode(socket.recv(timeout=0.25))
-            except TimeoutError:
-                continue
-            topic = packet.get("topic", "")
-            if not topic.startswith("smd+"):
-                continue
-            book = books.get(topic[4:])
-            if book is None:
-                continue
-            minute = book.update(packet, datetime.now(UTC), window)
-            if book.at is not None:
+    session = gateway.session
+    if not session or session.epoch != epoch:
+        raise BrokerError("Waiting for IB Gateway.")
+    revision = session.revision
+    while session is gateway.session and session.ready and session.revision == revision:
+        tick = time.monotonic()
+        now = datetime.now(UTC)
+        if tick >= next_check:
+            state = db.control(conn)
+            if state["epoch"] != epoch or not _connected(state):
+                _state(
+                    conn, mapping, epoch, "waiting", "Waiting for a verified IBKR connection."
+                )
+                _incident(conn, mapping, "Broker session disconnected or superseded.")
+                conn.commit()
+                return
+            if now.astimezone(history.NY).date() != day:
+                day = now.astimezone(history.NY).date()
+                window = qualification.window(day)
+            for book in books.values():
+                if book.current and now >= book.current.at + timedelta(seconds=63):
+                    closed.append(book.close())
+            quotes = {book.symbol: book.quote() for book in books.values()}
+            ready = sum(row["realtime"] for row in quotes.values())
+            if not window or not window[0] <= now < window[1]:
                 last_market_data = tick
-            if minute:
-                closed.append(minute)
+            elif tick - last_market_data > 90 and len(pending) < len(books):
+                raise BrokerError("No current IBKR updates. Verify data entitlements.")
+            message = f"{ready}/{len(books)} real-time contracts verified."
+            if pending:
+                message += f" {len(pending)} awaiting paced subscription."
+            if not queue.empty():
+                message += f" {queue.qsize()} recordings pending."
+            _state(conn, mapping, epoch, "streaming", message, quotes)
+            _persist(conn, mapping, epoch, queue, closed)
+            closed.clear()
+            next_check = tick + 0.5
+        if pending and tick >= next_subscribe:
+            conid = contracts[pending[0]]
+            if conid in session.tickers or _paced(conn, conid):
+                gateway.call(session.subscribe(pending[0], conid), timeout=5)
+                pending.pop(0)
+                next_subscribe = tick + 0.25
+            else:
+                next_subscribe = tick + 5
+        try:
+            packet = session.packets.get(timeout=0.25)
+        except Empty:
+            continue
+        book = books.get(packet["conid"])
+        if book is None:
+            continue
+        minute = book.update(packet, datetime.now(UTC), window)
+        if book.at is not None:
+            last_market_data = tick
+        if minute:
+            closed.append(minute)
+    raise BrokerError("IB Gateway interrupted. Waiting for fresh quotes.")
 
 
 def _recorded(store, mapping, stamp, digest):
     if not digest or not history.DIGEST.fullmatch(digest):
         return False
     day = stamp.astimezone(history.NY).date()
-    key = f"market-data/ibkr/smd/date={day}/{digest}.parquet"
+    key = f"market-data/ibkr/tws/date={day}/{digest}.parquet"
     publication = json.loads(store.read(f"manifests/ibkr/{digest}.json", 65536))
     return (
         publication["mapping"] == mapping
@@ -515,7 +512,7 @@ def qualify(conn):
     if frozen["frozen"] >= qualification.window(first)[0]:
         issues.add("Plan frozen after observation began")
     if not plan["units_confirmed"]:
-        issues.add("Confirm the 7762 volume multiplier")
+        issues.add("Confirm the TWS cumulative volume multiplier")
     symbols = set(plan["contracts"])
     if plan["benchmark"] not in symbols or len(symbols) < 3:
         issues.add("Include a benchmark and at least two other contracts")
@@ -530,7 +527,7 @@ def qualify(conn):
     report["dates"] = plan["dates"]
     report["mapping"] = mapping
     report["strategy"] = plan["strategy"]
-    report["weighting"] = "IBKR sampled prices weighted by 7762 deltas vs Massive minute VWAP"
+    report["weighting"] = "IBKR sampled prices weighted by TWS cumulative deltas vs Massive minute VWAP"
     if report["status"] == "Pass":
         # Do not erase a failed session simply because the next day looks better.
         last = sessions[-1]
@@ -635,7 +632,7 @@ def run():
                 reason = (
                     str(error)
                     if isinstance(error, BrokerError)
-                    else "IBKR stream unavailable. Verify login, TLS and data permissions."
+                    else "IBKR stream unavailable. Verify login and data permissions."
                 )
                 _state(conn, mapping, state["epoch"], "error", reason)
                 _incident(conn, mapping, reason)

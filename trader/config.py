@@ -5,8 +5,9 @@ PROFILE = os.getenv("PROFILE", "paper")
 if PROFILE not in ("paper", "live"):
     raise RuntimeError("Invalid profile")
 LIVE = PROFILE == "live"
-GATEWAY = os.getenv("GATEWAY", "https://host.docker.internal:5000/v1/api")
-PIN = os.getenv("GATEWAY_CERT_SHA256") or None
+GATEWAY = "ib-gateway"
+GATEWAY_PORT = 4003 if LIVE else 4004
+CLIENT_ID = 17
 SECRET_DIR = Path("/run/arcturus")
 
 

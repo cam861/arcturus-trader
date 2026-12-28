@@ -1,14 +1,13 @@
-"""Client Portal wire format for the isolated paper supervisor."""
+"""Only the supervised paper writer may submit TWS orders."""
 
-import hashlib
-import json
+import asyncio
 import os
-import re
-from contextlib import contextmanager
-from http.client import HTTPSConnection
 
-from . import broker, config
+from ib_async import LimitOrder, MarketOrder, Stock, StopOrder
+
+from . import config
 from .accounts import valid_account
+from .broker import gateway
 from .risk import number, require
 
 
@@ -16,104 +15,78 @@ def reference(intent_id, leg):
     return "at-" + intent_id.hex + "-" + leg
 
 
-@contextmanager
-def prepare(account):
-    """Verify the signed-in session and authenticate the actual socket before dispatch."""
+def check(account):
     require(
         config.PROFILE == "paper"
         and os.getenv("PAPER_EXECUTION") == "enabled"
         and valid_account(account, "paper"),
         "Paper session required.",
     )
-    gateway = broker._Gateway(config.GATEWAY, account, config.PIN)
-    broker._check_session(**gateway.read("status"))
-    broker._check_selected(gateway.read("accounts"), account)
-    wire = HTTPSConnection(gateway.host, gateway.port, context=gateway.context, timeout=3)
-    try:
-        wire.connect()
-        if gateway.pin:
-            cert = wire.sock.getpeercert(binary_form=True)
-            require(hashlib.sha256(cert).hexdigest() == gateway.pin, "IBKR certificate mismatch.")
-        # Bound the actual write while Stop is serialized with it. Read the result later.
-        wire.sock.settimeout(0.5)
-        yield wire
-    finally:
-        wire.close()
 
 
-def request(account, order, kind):
+async def send(session, account, epoch, order, kind):
+    """Run inside the dispatch fence, with no suspension between bracket legs."""
+    check(account)
     require(
-        config.PROFILE == "paper"
-        and os.getenv("PAPER_EXECUTION") == "enabled"
-        and valid_account(account, "paper"),
-        "Paper session required.",
+        session is not None and session is gateway.session and session.ready
+        and session.epoch == epoch and session.account == account,
+        "Paper session changed. Reconcile first.",
     )
-    base = f"/v1/api/iserver/account/{account}"
-    if kind in ("cancel_entry", "cancel_stop"):
-        identifier = order["legs"][kind.removeprefix("cancel_")]["id"]
-        require(re.fullmatch(r"[0-9]+", identifier), "Invalid broker order identifier.")
-        return "DELETE", f"{base}/order/{identifier}", None
+    session.verify()
+    ib = session.ib
     candidate = order["candidate"]
-    common = {
-        "acctId": account,
-        "conid": int(candidate["conid"]),
-        "ticker": order["symbol"],
-        "tif": "DAY",
-        "outsideRTH": False,
-        "quantity": order["quantity"],
-    }
+    stock = Stock(order["symbol"], "SMART", "USD", conId=int(candidate["conid"]))
+
+    def ref(leg):
+        return reference(order["id"], leg)
+
+    if kind in ("cancel_entry", "cancel_stop"):
+        leg = kind.removeprefix("cancel_")
+        identifier = order["legs"][leg]["id"]
+        matches = [
+            t for t in ib.openTrades()
+            if t.order.account == account and t.order.clientId == config.CLIENT_ID
+            and str(t.order.orderId) == identifier and t.order.orderRef == ref(leg)
+            and t.contract.conId == stock.conId
+        ]
+        require(len(matches) == 1, "Cannot verify cancellation ownership.")
+        trade = matches[0]
+        ib.client.cancelOrder(trade.order.orderId, "")
+        return {kind: trade}
+
+    args = {"account": account, "tif": "DAY", "outsideRth": False}
+    qty = order["quantity"]
     if kind == "entry":
-        parent = reference(order["id"], "entry")
-        orders = [
-            {
-                **common,
-                "cOID": parent,
-                "side": "BUY",
-                "orderType": "LMT",
-                "price": float(number(candidate["ask"])),
-            },
-            {
-                **common,
-                "cOID": reference(order["id"], "stop"),
-                "parentId": parent,
-                "side": "SELL",
-                "orderType": "STP",
-                "price": float(number(candidate["stop"])),
-            },
-        ]
-    else:
-        require(kind == "exit" and 0 < order["held"] <= order["quantity"], "Unsafe exit quantity.")
-        orders = [
-            {
-                **common,
-                "cOID": reference(order["id"], "exit"),
-                "quantity": order["held"],
-                "side": "SELL",
-                "orderType": "MKT",
-            }
-        ]
-    return "POST", f"{base}/orders", json.dumps({"orders": orders}, allow_nan=False)
-
-
-def acknowledgement(wire, order, kind):
-    """Never auto-confirm IBKR warnings. Acknowledgement is not reconciliation."""
-    wire.sock.settimeout(4)
-    with wire.getresponse() as response:
-        require(response.status == 200, "Broker response needs review.")
-        body = json.loads(response.read(65536))
-    if kind.startswith("cancel_"):
-        require(isinstance(body, dict) and not body.get("error"), "Cancellation unconfirmed.")
-        return {}
-    require(isinstance(body, list) and body, "Missing broker acknowledgement.")
-    ids = {}
-    for result in body:
-        require(
-            not result.get("message")
-            and not result.get("error")
-            and re.fullmatch(r"[0-9]+", str(result.get("order_id"))),
-            "IBKR requires review. No warning confirmed.",
+        parent = LimitOrder(
+            "BUY", qty, float(number(candidate["ask"])), **args,
+            orderRef=ref("entry"), orderId=ib.client.getReqId(), transmit=False,
         )
-        for leg in ("entry", "stop") if kind == "entry" else ("exit",):
-            if result.get("local_order_id") == reference(order["id"], leg):
-                ids[leg] = str(result["order_id"])
-    return ids
+        stop = StopOrder(
+            "SELL", qty, float(number(candidate["stop"])), **args,
+            orderRef=ref("stop"), orderId=ib.client.getReqId(), transmit=True,
+            parentId=parent.orderId,
+        )
+        require(parent.orderId > 0, "Missing broker order ID.")
+        return {"entry": ib.placeOrder(stock, parent), "stop": ib.placeOrder(stock, stop)}
+
+    require(kind == "exit" and 0 < order["held"] <= qty, "Unsafe exit quantity.")
+    exit_order = MarketOrder("SELL", order["held"], **args, orderRef=ref("exit"))
+    return {"exit": ib.placeOrder(stock, exit_order)}
+
+
+async def acknowledgement(session, trades):
+    """A local Trade object alone proves nothing. Wait for broker status."""
+    while session is gateway.session and session.ready:
+        if all(
+            t.orderStatus.status in (
+                ("Cancelled", "ApiCancelled", "Filled") if leg.startswith("cancel_")
+                else ("Submitted", "PreSubmitted", "Filled")
+            )
+            for leg, t in trades.items()
+        ):
+            return {
+                leg: str(t.order.orderId) for leg, t in trades.items()
+                if not leg.startswith("cancel_")
+            }
+        await asyncio.sleep(0.05)
+    raise ConnectionError

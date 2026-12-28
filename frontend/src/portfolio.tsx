@@ -67,15 +67,18 @@ function Balances({ broker }: { broker: Broker }) {
 }
 function BrokerPanel({ state, controls }: Props) {
   const connected = state.broker_status === "connected";
-  const connecting = state.broker_status === "connecting";
+  const retrying = state.broker_status === "reconnecting";
+  const connecting = retrying || state.broker_status === "connecting";
   const ready = state.account && state.worker_online && !controls.disabled;
   const hint = !state.account
     ? "Set the allowed IBKR account in 1Password, then restart the stack."
-    : connecting
-      ? "Checking the gateway session and matching the allowed account…"
-      : connected
-        ? "Last verified " + timestamp(state.broker?.synced_at)
-        : "Sign in to Client Portal Gateway for this profile, then connect to verify your account and load balances.";
+    : retrying
+      ? "Broker data is stale. Entries are off while the worker retries."
+      : connecting
+        ? "Checking the gateway session and matching the allowed account…"
+        : connected
+          ? "Last verified " + timestamp(state.broker?.synced_at)
+          : "Sign in to IB Gateway for this profile, then connect to verify your account and load balances.";
   return (
     <Card className="gap-4 p-5 shadow-none sm:p-6">
       <div className="flex flex-wrap items-center gap-3">
@@ -89,10 +92,19 @@ function BrokerPanel({ state, controls }: Props) {
           )}
         >
           <span className="size-1.5 rounded-full bg-current" />
-          {state.broker_status}
+          {connected ? "Observing" : state.broker_status}
         </span>
       </div>
       <p className="max-w-prose text-muted-foreground">{hint}</p>
+      {connected && (
+        <p className="text-sm text-muted-foreground">
+          {state.fx ? `1 USD = ${Number(state.fx).toFixed(5)} AUD` : "USD/AUD unavailable"}
+          {" · "}
+          {state.feed.status === "disabled"
+            ? "Quotes disabled"
+            : `${state.feed.symbols.filter((s) => s.fresh).length} of ${state.feed.symbols.length} quotes fresh`}
+        </p>
+      )}
       <div className="flex flex-wrap gap-2">
         {connected ? (
           <Button
@@ -108,7 +120,7 @@ function BrokerPanel({ state, controls }: Props) {
             onClick={() => void controls.run("connect")}
           >
             <Cable />
-            {connecting ? "Connecting…" : "Connect IBKR"}
+            {retrying ? "Reconnecting…" : connecting ? "Connecting…" : "Connect IBKR"}
           </Button>
         )}
         {state.broker_status !== "disconnected" && (
@@ -218,7 +230,7 @@ export function Accounts({ state, controls }: Props) {
             <Environment profile={profile} />
             {profile === state.profile ? (
               <>
-                <span className="font-mono">{state.account ?? "Unlinked"}</span>
+                <span className="font-mono">{state.broker?.account ?? (state.account ? "Unverified" : "Unlinked")}</span>
                 <span className="ml-auto text-muted-foreground">
                   {engine(state)}
                 </span>

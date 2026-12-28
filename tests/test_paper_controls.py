@@ -71,10 +71,9 @@ def test_selling_requires_terminal_bracket_and_no_earlier_exit():
 
 
 def test_wire_never_builds_a_live_mutation():
-    for action in ("entry", "cancel_entry", "cancel_stop", "exit"):
-        for account in ("", "U1234567", "DU1234567/order", "DUR1234567?x"):
-            with pytest.raises(PaperError):
-                paper_wire.request(account, {}, action)
+    for account in ("", "U1234567", "DU1234567/order", "DUR1234567?x"):
+        with pytest.raises(PaperError):
+            paper_wire.check(account)
 
 
 def test_durable_references():

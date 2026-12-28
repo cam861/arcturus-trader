@@ -4,7 +4,7 @@ The existing paper login can remain in use. The next milestone is a verified liv
 
 ## Start with the scanner
 
-1. Pull the latest `codex/observation-uat` branch. Preserve the existing gateway and certificate pin in `compose.override.yaml`. Check [IBKR](ibkr.md) and [storage](history.md) before proceeding. For local RustFS, include `-f compose.local.yaml` after `-f compose.yaml` in the commands below.
+1. Check [IBKR](ibkr.md) and [storage](history.md) before proceeding. For local RustFS, include `-f compose.local.yaml` after `-f compose.yaml` in the commands below.
 2. Copy the [paper settings](../compose.research.yaml) once. The local copy is ignored by Git. Keep the two vault bootstrap settings in the normal environment file.
 
    ```sh
@@ -12,11 +12,11 @@ The existing paper login can remain in use. The next milestone is a verified liv
    ```
 
 3. Verify each contract and sector, the benchmark and your streaming and retention entitlements. The three included contracts demonstrate a small watchlist. Adjust it before freezing the evaluation. Leave the AI, alert and order switches disabled. For an initial connectivity check, leave the date and volume units unset.
-4. Use these three files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add a fourth file for paid reviews. The following shell function keeps the existing local gateway configuration.
+4. Use these two files for observation. The [paper AI instructions](#gpt-54-mini-for-paper-uat) add another file for paid reviews. The following shell function keeps the existing local gateway configuration.
 
    ```sh
    arcturus_paper() {
-     docker compose -f compose.yaml -f compose.override.yaml -f compose.local-research.yaml "$@"
+     docker compose -f compose.yaml -f compose.local-research.yaml "$@"
    }
    arcturus_paper config -q
    arcturus_paper up -d --build
@@ -53,7 +53,7 @@ On the paper host, keep the existing gateway, storage and watchlist files from t
 
 ```sh
 arcturus_paper_ai() {
-  docker compose -f compose.yaml -f compose.override.yaml -f compose.local-research.yaml -f compose.paper-ai.yaml "$@"
+  docker compose -f compose.yaml -f compose.local-research.yaml -f compose.paper-ai.yaml "$@"
 }
 arcturus_paper_ai config -q
 arcturus_paper_ai up -d --build bootstrap worker web

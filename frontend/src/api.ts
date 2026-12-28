@@ -96,8 +96,9 @@ export interface State {
   account: string | null;
   csrf: string;
   version: number;
-  broker_status: "connected" | "disconnected" | "connecting" | "error";
+  broker_status: "connected" | "disconnected" | "connecting" | "reconnecting" | "error";
   broker_error: string | null;
+  fx: Amount;
   broker: Broker | null;
   store: {
     ready: boolean;

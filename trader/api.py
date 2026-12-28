@@ -140,6 +140,7 @@ def snapshot(conn, session):
             "account",
             "broker_status",
             "broker_error",
+            "fx",
             "broker",
             "massive_configured",
             "worker_online",
@@ -291,6 +292,16 @@ def command(request, action, body):
 
         else:
             disconnect = action == "disconnect"
+            if current["broker_status"] == "error":
+                if action == "reconcile":
+                    raise HTTPException(409, "Correct the account and select Connect.")
+                if action == "connect":
+                    conn.execute(
+                        """UPDATE control SET broker_status='connecting', epoch=epoch+1,
+                        broker_error=NULL, version=version+1"""
+                    )
+                    db.audit(conn, action, "Rechecking account identity.")
+                    return snapshot(conn, session)
             if not paper.can_disconnect(conn) or (
                 action == "reconcile" and current["broker_status"] == "connected"
             ):

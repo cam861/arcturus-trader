@@ -1,6 +1,6 @@
 # Arcturus Trader
 
-Single-owner console for IBKR Web API observation, Massive history and **supervised paper UAT**. The default deployment observes the configured account and downloads requested history. The optional research configuration adds live scanning, decision review, four independent virtual books and performance reporting.
+Single-owner console for IB Gateway observation, Massive history and **supervised paper UAT**. The default deployment observes the configured account and downloads requested history. The optional research configuration adds live scanning, decision review, four independent virtual books and performance reporting.
 
 **Already connected to the paper gateway?** Follow [the scanner and evaluation guide](docs/operations.md) to add a watchlist without replacing your local gateway or storage settings. Complete [feed qualification](docs/feed.md) before considering [paper execution](docs/paper.md). Production supports observation only. Paid inference, alerts and paper orders are disabled by default. The [GPT-5.4 mini paper overlay](docs/operations.md#gpt-54-mini-for-paper-uat) enables paid reviews with shared US$0.25 daily and US$3 monthly limits.
 
@@ -32,7 +32,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    | Massive | Set `massive_key` to the API key for historical stock bars. |
    | Arcturus Trader Paper AI | Optional `openai_key` and `alert_webhook`, read only when their respective switches are enabled. |
 
-   Provisioning preserves existing items. Bootstrap reads `IBKR/ibkr_account` and `Massive/massive_key` directly from the selected vault. If you used the earlier combined Paper Providers item, move its values into those two fields before upgrading. A new installation can leave either field set to `UNSET` to disable that integration. A missing item or unreadable field stops bootstrap.
+   Provisioning preserves existing items. Bootstrap reads `IBKR/ibkr_account` and `Massive/massive_key` directly from the selected vault. A new installation can leave either field set to `UNSET` to disable that integration. A missing item or unreadable field stops bootstrap.
 
    Check access before starting the stack. This read-only command reports whether the fields are populated and checks the paper ID format. It never displays values or contacts either provider.
 
@@ -40,7 +40,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    docker compose run --rm --no-deps bootstrap check-providers
    ```
 
-3. Use a dedicated read-only vault token for ordinary starts. Choose [local RustFS](docs/history.md#local-development-with-rustfs) or [hosted S3](docs/history.md#hosted-s3-or-cloudflare-r2). For local development set `COMPOSE_FILE=compose.yaml:compose.local.yaml` in `.env` on Linux or macOS. Include `compose.override.yaml` in that list if using the [IBKR gateway](docs/ibkr.md).
+3. Use a dedicated read-only vault token for ordinary starts. Choose [local RustFS](docs/history.md#local-development-with-rustfs) or [hosted S3](docs/history.md#hosted-s3-or-cloudflare-r2). For local development set `COMPOSE_FILE=compose.yaml:compose.local.yaml` in `.env` on Linux or macOS. IB Gateway is included in the base stack.
 
 4. Build and start. Compose runs PostgreSQL in Docker. The local deployment initializes the RustFS bucket automatically. Hosted deployments use a pre-existing bucket.
 
@@ -50,7 +50,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
    docker compose ps -a
    ```
 
-   Open [the paper console](http://127.0.0.1:8080) and sign in with the Owner item's generated password. The console and journal can run without an authenticated gateway. A successful bootstrap exits with code 0.
+   [Sign in to IB Gateway](docs/ibkr.md), then open [the paper console](http://127.0.0.1:8080) and sign in with the Owner item's generated password. The console and journal can run without an authenticated gateway. A successful bootstrap exits with code 0.
 
 5. For a controlled secret reload, stop the project with `docker compose down`, then run `docker compose up -d` and reconnect. Do not include `-v`. The named PostgreSQL volume preserves the journal. In-flight historical jobs return to the queue on worker restart and recheck existing partitions. Sign out to revoke the browser session. Disconnect separately to stop IBKR monitoring.
 
@@ -62,7 +62,7 @@ Use Docker with Compose v2.24.4 or newer. The default project is paper. Only the
 | Accounts | Sign in at IBKR and connect. Compare account suffix, cash, buying power, positions, orders and executions. Reconcile and check the timestamp advances. Wrong account, competing session or failed authentication prevents a usable snapshot. |
 | Market data | Confirm existing entitlements and private retention rights. Request two completed sessions for one ticker, check downloaded sessions, inspect the manifest and export CSV. Repeat for reuse. Repeat with a different interval. Review missing sessions explicitly. |
 | Journal | Sign-ins, disconnects, Stop and acquisition outcomes are recorded. In observation mode, verify Stop leaves broker orders unchanged. In an armed run, Stop inhibits entries and requests cancellation of known strategy buys. |
-| Recovery | Restart the worker. Confirm the UI returns to disconnected, the journal survives, and a fresh Connect is required. Check S3 health before restarting downloads. |
+| Recovery | Restart the worker. Confirm observation resumes after a prior Connect, the journal survives and entries remain off. Check S3 health before restarting downloads. |
 
 The worker reconciles approximately every 20 seconds during observation and more often during an active paper run. A failed read clears the displayed snapshot. A successful snapshot older than 90 seconds is stale. The app does not sign in to IBKR, supply MFA, switch accounts, close unrelated positions or certify that an account is flat. Review discrepancies directly at IBKR.
 
@@ -75,10 +75,10 @@ docker compose --env-file .env.live -f compose.yaml -f compose.live.yaml build b
 docker compose --env-file .env.live -f compose.yaml -f compose.live.yaml run --rm --no-deps bootstrap provision
 ```
 
-Use the generated **Arcturus Trader Live** items in that vault. Configure the Live Providers account ID and put the Live Owner `totp_secret` in your authenticator as a 30-second, six-digit SHA-1 TOTP. Use the broker's read-only permissions. Configure the live S3 item in the live vault. Put the separate live gateway pin in `compose.local-live.yaml`. Switch to the live vault's read-only bootstrap token before starting.
+Use the generated **Arcturus Trader Live** items in that vault. Configure the Live Providers account ID and put the Live Owner `totp_secret` in your authenticator as a 30-second, six-digit SHA-1 TOTP. Use the broker's read-only permissions. Configure the live S3 item in the live vault. Switch to the live vault's read-only bootstrap token before starting.
 
 ```sh
-docker compose --env-file .env.live -f compose.yaml -f compose.live.yaml -f compose.local-live.yaml up -d --build
+docker compose --env-file .env.live -f compose.yaml -f compose.live.yaml up -d --build
 ```
 
 Visit [the live console](https://127.0.0.1:8443). Use only one publisher for the shared store. Do not run concurrent independent writers. Live trading requires a separate future release and owner approval.

@@ -10,7 +10,7 @@ Arcturus uses one S3 API for market history, manifests and IBKR recordings. Post
 
 1. Pick an existing, dedicated directory on a persistent disk. Give RustFS (UID and GID 10001) write access. Check the drive is mounted and shared with Docker Desktop if applicable. Keep this directory outside the repository. RustFS owns the on-disk format.
 2. Keep the [vault bootstrap settings](../README.md#quick-start-on-the-docker-host) for the application's other secrets. In the private, owner-only `.env`, set `RUSTFS_DATA_PATH` to the absolute directory path, and set `S3_ACCESS_KEY` and `S3_SECRET` to unique values. Generate each with `openssl rand -hex 16` and `openssl rand -hex 32` respectively. Keep the same pair across restarts. Use dedicated development credentials. Optionally set `S3_BUCKET` (default `arcturus-paper`).
-3. Run these commands at the repository root. To include the gateway, append `-f compose.override.yaml` after the local file on each command.
+3. Run these commands at the repository root.
 
 ```sh
 docker compose -f compose.yaml -f compose.local.yaml config -q

@@ -18,9 +18,11 @@ The following adjusted SPY requests ran through the authenticated FastAPI interf
 
 Each repeated request returned the same pinned manifest and byte-identical CSV. The service verified the referenced Parquet checksums before export. All five jobs completed. The test stack was stopped after verification.
 
-## Original broker connectivity check
+## IB Gateway socket checks
 
-The official Client Portal Gateway ran in an isolated network shared with the worker. The adapter verified the TLS leaf against the gateway keystore on loopback. The gateway logged a refused upstream connection to `api.ibkr.com:443` during the authentication-status request. The adapter reported a timeout. A separate HTTP check through the environment proxy reached IBKR and received HTTP 401 while signed out. No authenticated broker session, balances, positions or orders were observed. The unavailable-gateway test left no broker snapshot. No orders were sent.
+The TWS client was exercised against a loopback protocol simulator in an isolated Docker test image. Checks included authentication handshake timeouts, account identity, incomplete responses, disconnection, retained and lost subscriptions, stale callbacks, FX and quote freshness. Paper order tests used a mocked sender. Both paper and live Compose configurations validated. Registry access was unavailable, so the actual Gateway image, login, account values and restart timing still need the [read-only paper check](ibkr.md). No broker orders were sent.
+
+The remaining historical results below predate the socket change.
 
 ## Other completed checks
 
@@ -42,7 +44,7 @@ The operator separately confirmed that the paper account was working on their ho
 
 ## Operator acceptance remaining
 
-1. Verify the [registered drive](history.md), contract IDs, streaming permissions, volume units, clock and USD/AUD FX on the paper host. Compare the WebSocket stream and recorded bars to the gateway. Run [the frozen qualification](feed.md) for 20 full sessions, review divergences, verify drift and test disruptions. There is no measured Pass yet.
+1. Verify the [registered drive](history.md), contract IDs, streaming permissions, volume units, clock and USD/AUD FX on the paper host. Compare the TWS tick stream and recorded bars to the gateway. Run [the frozen qualification](feed.md) for 20 full sessions, review divergences, verify drift and test disruptions. There is no measured Pass yet.
 2. Approve data-use rights, a dated model, prices and spending caps before any paid call. Validate invoice attribution, timeouts and webhook delivery under supervision. No model or external alert requests were sent during development.
 3. Follow [the supervised paper checklist](paper.md) only after qualification. No paper or production orders were sent. Verify broker bracket acceptance, actual fills, protection, cancellation, Flatten, loss of connectivity, recovery and statement reconciliation. Neither account connectivity nor passing local tests proves the order lifecycle.
 4. Accumulate forward evidence before drawing conclusions. The reports require 60 complete sessions and 200 closed trades per strategy. Verify the load and latency objectives separately. Historical coverage compares requested symbols only. The current system does not reconstruct point-in-time index membership, infer cash flows from incomplete statements, purchase alternative data, deploy to AWS or enable live trading.

@@ -1,5 +1,4 @@
 # Paper only. Copy to compose.local-research.yaml and review docs/operations.md.
-# Keep the current compose.override.yaml with the gateway and pin.
 # For approved GPT-5.4 mini reviews, append -f compose.paper-ai.yaml after this file.
 x-switches: &switches
   AI_ENABLED: "disabled"
@@ -31,5 +30,5 @@ services:
       # Verify contracts and rights before subscribing. An empty list turns the feed off.
       FEED_CONIDS: "SPY:756733,AAPL:265598,MSFT:272093"
       FEED_START: ""
-      # Uncomment only after verifying whether 7762 counts shares (1) or lots (100).
+      # Uncomment only after verifying whether TWS cumulative volume counts shares (1) or lots (100).
       # FEED_VOLUME_MULTIPLIER: "1"
