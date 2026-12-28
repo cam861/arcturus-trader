@@ -18,6 +18,10 @@ class BrokerError(Exception):
     """Safe operator feedback. Never include a URL, broker message or raw ID."""
 
 
+class _StatusUnauthorized(BrokerError):
+    """Brokerage status returned 401, but the portal login may still be valid."""
+
+
 _LOGIN = "Sign in to IBKR Client Portal Gateway and complete MFA, then reconnect."
 _PENDING = "IBKR brokerage session is not ready. Wait a few seconds, then reconnect."
 _COMPETING = "Resolve the competing IBKR session first."
@@ -146,6 +150,8 @@ class _Gateway:
                 headers["Content-Type"] = "application/json"
             conn.request(method, path, body=body, headers=headers)
             with conn.getresponse() as response:
+                if name == "status" and response.status == 401:
+                    raise _StatusUnauthorized(_LOGIN)
                 _require(
                     response.status not in (401, 403) and not 300 <= response.status < 400, _LOGIN
                 )
@@ -344,8 +350,18 @@ def observe(
         _check_account(account, profile)
         gateway = _Gateway(url, account, fingerprint)
         started = datetime.now(UTC)
-        status = gateway.read("status")
         portfolio = None
+        try:
+            status = gateway.read("status")
+        except _StatusUnauthorized:
+            if not connect or profile != "paper":
+                raise
+            # A fresh portal login can see the paper account before brokerage status is ready.
+            portfolio = _portfolio(gateway, account)
+            try:
+                status = gateway.read("status")
+            except _StatusUnauthorized:
+                raise BrokerError(_PENDING) from None
         if (
             connect
             and profile == "paper"
@@ -354,10 +370,20 @@ def observe(
             and type(status.get("connected")) is bool
         ):
             # Portfolio access proves the gateway login can see this exact paper account.
-            portfolio = _portfolio(gateway, account)
+            if portfolio is None:
+                portfolio = _portfolio(gateway, account)
             gateway.initialize()
             status = gateway.read("status")
             _require(status.get("competing") is not True, _COMPETING)
+            if (
+                status.get("authenticated") is False
+                and status.get("fail")
+                == "Force compete capability must be used together with compete flag"
+            ):
+                raise BrokerError(
+                    "IBKR rejected the paper connection with compete=false. "
+                    "Arcturus will not take over another session. Check the paper login in IBKR."
+                )
             _require(status.get("authenticated") is True, _PENDING)
         _check_session(**status)
         _check_selected(gateway.read("accounts"), account)
@@ -380,7 +406,10 @@ def observe(
                 row["currency"] == other and Decimal(row["fx_rate"] or 0) > 0
                 for row in snapshot["cash"]
             ):
-                rate = _number(gateway.read("usd_aud").get("rate"))
+                try:
+                    rate = _number(gateway.read("usd_aud").get("rate"))
+                except TimeoutError:
+                    rate = None
                 if rate and Decimal(rate) > 0:
                     snapshot["usd_aud"] = rate
         # Discard the whole observation on a mid-read session or account change.

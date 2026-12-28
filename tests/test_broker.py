@@ -3,7 +3,7 @@
 import json
 import socket
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from trader.broker import (
     BrokerError,
@@ -93,6 +93,57 @@ class GatewayPolicy(unittest.TestCase):
 
 
 class ObservationSafety(unittest.TestCase):
+    @patch("trader.broker.time.sleep")
+    @patch("trader.broker.http.client.HTTPSConnection")
+    def test_initial_401_rechecks_status_only_after_paper_account_match(self, connection, sleep):
+        conn = connection.return_value
+        status = "/v1/api/iserver/auth/status"
+        portfolio = "/v1/api/portfolio/accounts"
+        for profile, account, connect, code, expected, error in [
+            ("paper", "DU1234567", True, 401, [status, portfolio, status], "not ready"),
+            ("paper", "DU7654321", True, 401, [status, portfolio], "Account mismatch"),
+            ("paper", "DU1234567", False, 401, [status], "Sign in"),
+            ("live", "U1234567", True, 401, [status], "Sign in"),
+            ("paper", "DU1234567", True, 403, [status], "Sign in"),
+        ]:
+            conn.request.reset_mock()
+            accounts = Mock(status=200)
+            accounts.read.return_value = b'[{"accountId":"DU1234567"}]'
+            conn.getresponse.return_value.__enter__.side_effect = [
+                Mock(status=code),
+                accounts,
+                Mock(status=401),
+            ]
+            with self.assertRaisesRegex(BrokerError, error):
+                observe("https://localhost", account, profile, connect=connect)
+            self.assertEqual([call.args[1] for call in conn.request.call_args_list], expected)
+
+    @patch("trader.broker._Gateway")
+    def test_fx_timeout_still_requires_final_account_and_session_checks(self, gateway):
+        account = "DU1234567"
+        active = {"authenticated": True, "connected": True, "competing": False}
+        selected = {"accounts": [account], "selectedAccount": account}
+        client = gateway.return_value
+        client.deadline = float("inf")
+        reads = [
+            active,
+            selected,
+            [{"accountId": account, "currency": "AUD"}],
+            {"netliquidation": {"amount": "100"}},
+            {"BASE": {}},
+            [],
+            {"snapshot": True, "orders": []},
+            [],
+            TimeoutError(),
+            selected,
+        ]
+        client.read.side_effect = [*reads, active]
+        snapshot = observe("https://localhost", account, "paper")
+        self.assertNotIn("usd_aud", snapshot)
+        client.read.side_effect = [*reads, dict(active, competing=True)]
+        with self.assertRaisesRegex(BrokerError, "competing"):
+            observe("https://localhost", account, "paper")
+
     @patch("trader.broker._Gateway")
     def test_paper_connect_requires_complete_snapshot_after_initialization(self, gateway):
         account = "DU1234567"
@@ -165,6 +216,25 @@ class ObservationSafety(unittest.TestCase):
             json.loads(requests[2].kwargs["body"]), {"publish": True, "compete": False}
         )
         sleep.assert_any_call(2)
+
+    @patch("trader.broker._Gateway")
+    def test_rejected_non_competing_session_does_not_retry_or_expose_broker_text(self, gateway):
+        client = gateway.return_value
+        inactive = {"authenticated": False, "connected": True, "competing": False}
+        for failure, expected in [
+            ("Force compete capability must be used together with compete flag", "compete=false"),
+            ("Other failure for DU1234567", "not ready"),
+        ]:
+            client.reset_mock()
+            client.read.side_effect = [
+                inactive,
+                [{"accountId": "DU1234567"}],
+                dict(inactive, fail=failure),
+            ]
+            with self.assertRaisesRegex(BrokerError, expected) as error:
+                observe("https://localhost", "DU1234567", "paper", connect=True)
+            self.assertNotIn(failure, str(error.exception))
+            client.initialize.assert_called_once_with()
 
     @patch("trader.broker._Gateway")
     def test_no_initialization_on_monitor_live_competition_or_wrong_account(self, gateway):
