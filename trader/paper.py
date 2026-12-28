@@ -11,8 +11,9 @@ from psycopg.pq import TransactionStatus
 from psycopg.types.json import Jsonb
 
 from . import config, db, paper_wire, risk
+from .history import NY
 from .paper_wire import reference
-from .risk import ALLOCATION, NY, ZERO, Capacity, PaperError, instant, number, require
+from .risk import ALLOCATION, ZERO, Capacity, PaperError, instant, number, require
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_runs (
@@ -800,43 +801,37 @@ def _find_active(conn, identifier):
 def _dispatch(conn, account, identifier, kind):
     attempted = False
     try:
-        with paper_wire.prepare(account) as wire:
-            with conn.transaction():
-                current = db.control(conn, lock=True)
-                _fence(conn, current, account)
-                order = _find_active(conn, identifier)
-                _dispatch_check(conn, current, order, kind)
-                inserted = conn.execute(
-                    """INSERT INTO paper_actions(intent,kind)
-                    VALUES (%s,%s) ON CONFLICT DO NOTHING""",
-                    (identifier, kind),
-                ).rowcount
-                if not inserted:
-                    return
-                if kind == "entry":
-                    conn.execute(
-                        "UPDATE paper_intents SET status='dispatching' WHERE id=%s", (identifier,)
-                    )
-                _event(conn, order, "dispatching", action=kind)
-            # A crash after this commit is ambiguous. Never replay the mutation.
-            with conn.transaction():
-                current = db.control(conn, lock=True)
-                _fence(conn, current, account)
-                order = _find_active(conn, identifier)
-                _dispatch_check(conn, current, order, kind)
-                method, path, payload = paper_wire.request(account, order, kind)
-                attempted = True
-                wire.request(
-                    method,
-                    path,
-                    payload,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "application/json",
-                        "User-Agent": "ArcturusTrader/0.1.0",
-                    },
+        paper_wire.check(account)
+        gateway = paper_wire.gateway
+        session = gateway.session
+        with conn.transaction():
+            current = db.control(conn, lock=True)
+            _fence(conn, current, account)
+            order = _find_active(conn, identifier)
+            _dispatch_check(conn, current, order, kind)
+            inserted = conn.execute(
+                """INSERT INTO paper_actions(intent,kind)
+                VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+                (identifier, kind),
+            ).rowcount
+            if not inserted:
+                return
+            if kind == "entry":
+                conn.execute(
+                    "UPDATE paper_intents SET status='dispatching' WHERE id=%s", (identifier,)
                 )
-            ids = paper_wire.acknowledgement(wire, order, kind)
+            _event(conn, order, "dispatching", action=kind)
+        # A crash after this commit is ambiguous. Never replay the mutation.
+        with conn.transaction():
+            current = db.control(conn, lock=True)
+            _fence(conn, current, account)
+            order = _find_active(conn, identifier)
+            _dispatch_check(conn, current, order, kind)
+            attempted = True
+            trades = gateway.call(
+                paper_wire.send(session, account, current["epoch"], order, kind), timeout=1
+            )
+        ids = gateway.call(paper_wire.acknowledgement(session, trades), timeout=4)
         with conn.transaction():
             db.control(conn, lock=True)
             conn.execute(

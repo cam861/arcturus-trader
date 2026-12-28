@@ -18,7 +18,19 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import config, db, engine, feed, history, library, paper, replay, reports, strategy
+from . import (
+    config,
+    db,
+    engine,
+    feed,
+    history,
+    library,
+    paper,
+    replay,
+    reports,
+    strategy,
+    watchlist,
+)
 from .reader import WebReader
 from .telemetry import operation
 
@@ -95,6 +107,11 @@ class Start(Command):
     mapping: str = Field(max_length=128)
 
 
+class Watch(Command):
+    symbol: str = Field(pattern=f"^{watchlist.SYMBOL}$")
+    archive: StrictBool
+
+
 class Flatten(Command):
     confirmation: str = Field(min_length=1, max_length=1024)
 
@@ -140,6 +157,7 @@ def snapshot(conn, session):
             "account",
             "broker_status",
             "broker_error",
+            "fx",
             "broker",
             "massive_configured",
             "worker_online",
@@ -164,6 +182,7 @@ def snapshot(conn, session):
         params = row.pop("request")
         result["jobs"].append({**row, **params})
     result["library"] = library.listing(conn)
+    result["watchlist"] = watchlist.listing(conn)
     return result
 
 
@@ -279,6 +298,11 @@ def command(request, action, body):
             return response
         if action == "history":
             detail = enqueue(conn, current, key, body)
+        elif action == "watchlist":
+            try:
+                detail = watchlist.edit(conn, body.symbol, body.archive)
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from None
         elif action == "start":
             paper.start(conn, current, body.mapping)
             detail = "Paper start accepted. Only portfolio C can reserve broker entries."
@@ -291,6 +315,16 @@ def command(request, action, body):
 
         else:
             disconnect = action == "disconnect"
+            if current["broker_status"] == "error":
+                if action == "reconcile":
+                    raise HTTPException(409, "Correct the account and select Connect.")
+                if action == "connect":
+                    conn.execute(
+                        """UPDATE control SET broker_status='connecting', epoch=epoch+1,
+                        broker_error=NULL, version=version+1"""
+                    )
+                    db.audit(conn, action, "Rechecking account identity.")
+                    return snapshot(conn, session)
             if not paper.can_disconnect(conn) or (
                 action == "reconcile" and current["broker_status"] == "connected"
             ):
@@ -350,9 +384,12 @@ def chart(request: Request, symbol: str, session: date | None = None):
     with db.connect() as conn:
         authorize(conn, request)
         day = session or strategy.session()
-        if symbol not in {r["symbol"] for r in feed.snapshot(conn)["symbols"]}:
+        contract = conn.execute(
+            "SELECT conid FROM watchlist WHERE symbol=%s AND conid IS NOT NULL", (symbol,)
+        ).fetchone()
+        if not contract:
             raise HTTPException(404, "Unknown watchlist symbol.")
-        rows = feed.bars(conn, symbol, day)
+        rows = feed.chart_bars(conn, symbol, contract["conid"], day)
         return {
             "symbol": symbol,
             "session": day,
@@ -422,6 +459,11 @@ def export_report(request: Request, kind: str, start: date | None = None, end: d
 @app.post("/api/history")
 def acquire(request: Request, body: Acquisition):
     return command(request, "history", body)
+
+
+@app.post("/api/watchlist")
+def watch(request: Request, body: Watch):
+    return command(request, "watchlist", body)
 
 
 @app.post("/api/{action}")

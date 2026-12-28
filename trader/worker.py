@@ -20,69 +20,87 @@ from . import (
     paper,
     reader,
     strategy,
+    watchlist,
 )
 from .telemetry import operation
 
 
-def observe(account, epoch, *, connect):
+def offline(epoch, message, *, mismatch=False):
+    with db.connect() as conn:
+        state = db.control(conn, lock=True)
+        if state["epoch"] != epoch:
+            return
+        if state["broker_error"] != message:
+            db.audit(conn, "broker.error", message)
+        conn.execute(
+            """UPDATE control SET broker_status=%s, broker_error=%s,
+            broker=NULL, fx=NULL, refresh_requested=false""",
+            ("error" if mismatch else "reconnecting", message),
+        )
+        paper.stop(conn, "Broker state unavailable. Inspect IBKR.")
+
+
+def observe(account, epoch):
+    gateway = broker.gateway
     try:
         with operation("ibkr.observe"):
-            result = broker.observe(
-                config.GATEWAY, account, config.PROFILE, config.PIN, connect=connect
-            )
-        error = None
+            result = gateway.call(gateway.observe(account, epoch))
+    except broker.Mismatch as exc:
+        offline(epoch, str(exc), mismatch=True)
+        return False
     except broker.BrokerError as exc:
-        error = str(exc)
-    except Exception:  # noqa: BLE001 - redact all provider failures at the worker boundary
-        error = "IBKR observation failed. Check gateway and reconnect."
+        offline(epoch, str(exc))
+        return False
+    except Exception:  # noqa: BLE001 - redact provider diagnostics at the worker boundary.
+        offline(epoch, broker.UNAVAILABLE)
+        return False
 
     with db.connect() as conn:
         state = db.control(conn, lock=True)
-        # A late response must never revive a disconnected or superseded session.
-        if epoch != state["epoch"]:
-            return
-        conn.execute("UPDATE control SET refresh_requested=false")
-        if error:
-            conn.execute(
-                "UPDATE control SET broker_status='error', broker_error=%s, broker=NULL,fx=NULL",
-                (error,),
-            )
-            paper.stop(conn, "Broker state unavailable. Inspect IBKR.")
-            db.audit(conn, "broker.error", error)
-        else:
-            conn.execute(
-                "INSERT INTO observations(snapshot,account_digest) VALUES(%s,%s)",
-                (Jsonb(result), state["account_digest"]),
-            )
-            conn.execute(
-                "UPDATE control SET broker_status='connected', broker_error=NULL, broker=%s,fx=%s",
-                (Jsonb(result), strategy.fx_rate(result)),
-            )
-            paper.reconcile(conn, db.control(conn))
-            if state["broker_status"] != "connected":
-                db.audit(
-                    conn, "broker.connected", "Allowlisted IBKR account verified and reconciled."
-                )
+        if epoch != state["epoch"] or not gateway.session or not gateway.session.ready:
+            return False
+        conn.execute(
+            "INSERT INTO observations(snapshot,account_digest) VALUES(%s,%s)",
+            (Jsonb(result), state["account_digest"]),
+        )
+        conn.execute(
+            """UPDATE control SET broker_status='connected', broker_error=NULL,
+            broker=%s,fx=%s, refresh_requested=false""",
+            (Jsonb(result), strategy.fx_rate(result)),
+        )
+        paper.reconcile(conn, db.control(conn))
+        if state["broker_status"] != "connected":
+            db.audit(conn, "broker.connected", "Allowlisted IBKR account verified and reconciled.")
+    return True
 
 
 def monitor(account):
-    last = 0
+    gateway = broker.gateway
+    epoch, due, delay = None, 0, 1
     while True:
         time.sleep(0.5)
         with db.connect() as conn:
             state = db.control(conn)
             idle = paper.can_disconnect(conn)
-        status = state["broker_status"]
-        if status in ("connected", "connecting") or (status == "error" and not idle):
-            period = (
-                20
-                if status == "error"
-                or (idle and status == "connected" and not state["refresh_requested"])
-                else 6
-            )
-            if time.monotonic() - last >= period:
-                last = time.monotonic()
-                observe(account, state["epoch"], connect=idle and status == "connecting")
+        if state["epoch"] != epoch:
+            epoch, due, delay = state["epoch"], 0, 1
+            if gateway.session:
+                gateway.call(gateway.close())
+        if state["broker_status"] in ("disconnected", "error"):
+            continue
+        session = gateway.session
+        if session and session.changed.is_set():
+            session.changed.clear()
+            offline(epoch, "IBKR connection interrupted. Rechecking account and orders.")
+            due = 0
+        if time.monotonic() < due and not state["refresh_requested"]:
+            continue
+        if observe(account, epoch):
+            delay = 1
+            due = time.monotonic() + (20 if idle else 6)
+        else:
+            due = time.monotonic() + delay
+            delay = min(30, delay * 2)
 
 
 def supervised(target, *args):
@@ -122,17 +140,19 @@ def broker_loop():
     with db.connect() as guard:
         if not guard.execute("SELECT pg_try_advisory_lock(8101) AS owned").fetchone()["owned"]:
             raise RuntimeError("An observation worker is already running")
-        db.control(guard, lock=True)
+        prior = db.control(guard, lock=True)
+        previous = prior["broker_status"]
         paper.stop(guard, "Worker restarted. Reconcile before starting.")
         idle = paper.can_disconnect(guard)
         guard.execute(
             """UPDATE control SET account=%s,account_digest=%s,broker_status=%s,
-            broker=NULL,fx=NULL,broker_error=NULL,epoch=epoch+1,version=version+1,
+            broker=NULL,fx=NULL,epoch=epoch+1,version=version+1,
+            broker_error=CASE WHEN broker_status='error' THEN broker_error END,
             massive_configured=%s,store=NULL,heartbeat=now(),analyst_key=%s,scan_at=NULL,scanner='[]'""",
             (
                 masked,
                 hashlib.sha256(account.encode()).hexdigest() if account else None,
-                "disconnected" if idle else "connecting",
+                previous if previous == "error" or (idle and previous == "disconnected") else "connecting",
                 bool(key),
                 analyst.ENABLED and bool(config.secret("openai_key")),
             ),
@@ -147,6 +167,7 @@ def broker_loop():
             (history_loop, (key,)),
             (library.ticker_loop, (key,)),
             (feed.run, ()),
+            (watchlist.resolve_pending, ()),
             (engine.run, ()),
             (engine.simulate, ()),
             (alerts.run, ()),

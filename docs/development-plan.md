@@ -8,7 +8,7 @@ The requested items 3–6 below refer to the follow-up work after paper gateway 
 
 | Item | Agent ownership and delivered code | Remaining acceptance |
 |---|---|---|
-| 3. Market observation | Feed agent owns WebSocket TLS, pacing, Parquet recording, qualification and baseline reads. Integrator owns the opening range scanner and verified historical replay. | Confirm rights, contracts, units and the frozen 20-session comparison on the operator host. |
+| 3. Market observation | Feed agent owns TWS tick subscriptions, pacing, Parquet recording, qualification and baseline reads. Integrator owns the opening range scanner and verified historical replay. | Confirm rights, contracts, units and the frozen 20-session comparison on the operator host. |
 | 4. AI and risk | Integrator owns evidence, structured opinion validation, usage ledger and budget controls. Broker agent owns AUD sizing, FX and loss constraints. | Approve a model revision, rates and caps. Verify provider usage, timeouts and ledger reconciliation. |
 | 5. Automated paper | Broker agent owns the fenced C writer, protection, reconciliation and recovery. Console agent owns readiness, Start, Stop and typed Flatten. | Test the [paper runbook](paper.md) under supervision after review. |
 | 6. Evaluation | Integrator owns A–D books, reporting queries and notifications. Console agent owns graph, charts, comparisons, print and CSV views. | Compare with broker statements, validate alerts and collect 60 complete sessions and 200 closed trades per evaluated strategy. |
@@ -17,7 +17,7 @@ Use [the operating guide](operations.md) and [verification record](verification.
 
 ## Initial observation decisions and dependencies
 
-- The operator requested the IBKR Web API. Use the Client Portal Gateway with interactive sign-in and MFA. A TWS socket is a different protocol. Re-qualify live feeds before treating any Web API feed as suitable for signals.
+- Use the containerized [IB Gateway](ibkr.md) with interactive sign-in and MFA. The worker shares one TWS session across observation, feeds and gated paper orders.
 - A deployment owns one profile, allowlisted account, database and vault. Connecting observes only, Stop records the existing entry inhibition, and disconnect discards the displayed snapshot. Never claim to have cancelled external orders or flattened holdings.
 - Require the operator to confirm existing Massive subscription coverage and local storage rights before a download. Limit this milestone to historical US equity bars. No plan changes, data sharing, live signals or third-party model uploads.
 - Keep licensed files on the explicitly configured store. PostgreSQL, authentication and broker monitoring must work without that drive. Use the real broker and Massive for acceptance. Missing credentials or incomplete observations leave their checks pending.
@@ -29,7 +29,7 @@ One integrator and three bounded implementation agents work on disjoint paths an
 
 | Owner | Parallel work | Handoff and acceptance |
 |---|---|---|
-| Broker | Client Portal authentication status, exact account and profile check, balances, paged positions, fills, orders | Return masked decimal snapshots or a safe error. Verify expired login, mismatch and reconciliation. No order API. |
+| Broker | TWS handshake, exact account and profile check, balances, positions, fills, orders | Return masked decimal snapshots or a safe error. Verify expired login, mismatch and reconciliation. No order API. |
 | History | Massive aggregates, session boundaries, immutable Parquet, coverage and quota guard | Return a pinned manifest and verified CSV. Repeat a request and confirm reuse. Refuse wrong stores and unsupported ranges. |
 | Console | TypeScript operator screens, dark/light theme, account status and data workflow | Exercise sign-in, navigation, Stop, missing states and mobile layout against the API. |
 | Integrator | 1Password CLI, Compose, PostgreSQL, FastAPI sessions, audit and command processing, telemetry, end-to-end checks | Freeze API first. Integrate and test each adapter, verify restart, stale requests and isolation, then run operator checklist. |

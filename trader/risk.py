@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
-from .history import NY, _calendar
-
 D = Decimal
 ZERO = D(0)
 ALLOCATION = D(5000)
@@ -46,6 +44,8 @@ def instant(value):
 
 
 def minutes_to_close(now: datetime) -> float | None:
+    from .history import NY, _calendar
+
     session = now.astimezone(NY).date()
     calendar = _calendar()
     if not calendar.is_session(session):
@@ -68,6 +68,8 @@ def check_quote(candidate, now):
 
 
 def entry_window(now):
+    from .history import NY, _calendar
+
     left = minutes_to_close(now)
     session = now.astimezone(NY).date()
     require(left is not None and left > 30, "Outside entry hours.")

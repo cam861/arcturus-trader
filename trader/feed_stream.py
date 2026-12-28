@@ -1,61 +1,13 @@
-"""Read-only IBKR Client Portal quote stream. Nothing here accepts a broker command."""
+"""Aggregate sparse TWS price and cumulative volume ticks by UTC receipt time."""
 
-import hashlib
-import json
 import re
-import ssl
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
-from websockets.sync.client import connect
-
-from .broker import BrokerError, _Gateway
+from .broker import BrokerError
 
 MAX_AGE = 5
-FIELDS = ("55", "6509", "31", "84", "86", "7762")
-
-
-class _Pinned:
-    """Authenticate the actual TLS socket before the HTTP upgrade is sent."""
-
-    def __init__(self, gateway):
-        self.gateway = gateway
-
-    def wrap_socket(self, sock, server_hostname):
-        secure = self.gateway.context.wrap_socket(sock, server_hostname=server_hostname)
-        if hashlib.sha256(secure.getpeercert(binary_form=True)).hexdigest() != self.gateway.pin:
-            secure.close()
-            raise ssl.SSLError("IBKR certificate mismatch.")
-        return secure
-
-
-def stream(url, fingerprint):
-    gateway = _Gateway(url, "", fingerprint)
-    host = f"[{gateway.host}]" if ":" in gateway.host else gateway.host
-    endpoint = f"wss://{host}:{gateway.port or 443}/v1/api/ws"
-    return connect(
-        endpoint,
-        ssl=_Pinned(gateway) if gateway.pin else gateway.context,
-        proxy=None,
-        user_agent_header="ArcturusTrader/0.1.0",
-        compression=None,
-        max_size=1_048_576,
-        open_timeout=5,
-        close_timeout=2,
-        ping_interval=15,
-        ping_timeout=10,
-    )
-
-
-def subscribe(conid):
-    if not re.fullmatch(r"[1-9]\d{0,11}", conid):
-        raise BrokerError("Invalid IBKR contract ID.")
-    return "smd+" + conid + "+" + json.dumps({"fields": FIELDS}, separators=(",", ":"))
-
-
-def realtime(code):
-    # The first character identifies real-time, delayed, frozen or no subscription.
-    return isinstance(code, str) and bool(re.fullmatch(r"R[PBpvd]*", code))
+FIELDS = ("last", "bid", "ask", "volume")
 
 
 def _number(value):
@@ -96,7 +48,7 @@ class Book:
         self.current = None
 
     def quote(self):
-        last, bid, ask = (self.prices.get(field, (None, None)) for field in ("31", "84", "86"))
+        last, bid, ask = (self.prices.get(field, (None, None)) for field in ("last", "bid", "ask"))
         times = (last[1], bid[1], ask[1])
         return {
             "symbol": self.symbol,
@@ -106,23 +58,18 @@ class Book:
             "ask": _text(ask[0]),
             "at": min(times).isoformat() if all(times) else None,
             "updated_at": self.at.isoformat() if self.at else None,
-            "realtime": realtime(self.code) and self.verified,
+            "realtime": self.code == 1 and self.verified,
         }
 
     def update(self, packet, now, session):
-        if packet.get("topic") != "smd+" + self.conid:
-            raise BrokerError("IBKR contract topic mismatch.")
-        if "55" in packet:
-            if packet["55"] != self.symbol:
-                raise BrokerError("IBKR contract and symbol disagree.")
-            self.verified = True
-        if "6509" in packet:
-            self.code = packet["6509"]
-        stamp = packet.get("_updated")
-        at = datetime.fromtimestamp(stamp / 1000, UTC) if type(stamp) is int else None
+        if packet["conid"] != self.conid or packet["symbol"] != self.symbol:
+            raise BrokerError("IBKR contract and symbol disagree.")
+        self.verified = True
+        self.code = packet["mode"]
+        at = packet["at"]
         usable = (
             self.verified
-            and realtime(self.code)
+            and self.code == 1
             and _recent(now, at)
             and (self.watermark is None or self.watermark <= at)
             and at <= now
@@ -136,7 +83,7 @@ class Book:
                 self.current.complete = False
             return None
         self.watermark = at
-        for field in ("31", "84", "86"):
+        for field in ("last", "bid", "ask"):
             if field in packet:
                 price = _number(packet[field])
                 if price:
@@ -145,8 +92,8 @@ class Book:
                     self.prices.pop(field, None)
 
         delta = None
-        if "7762" in packet:
-            volume = _number(packet["7762"])
+        if "volume" in packet:
+            volume = _number(packet["volume"])
             if volume is not None and self.volume is not None:
                 delta = (volume - self.volume) * self.multiplier
             self.volume = volume
@@ -158,9 +105,9 @@ class Book:
             closed = self.close()
             self.current = Minute(minute)
         bar = self.current
-        if not _recent(at, previous) or ("7762" in packet and (delta is None or delta < 0)):
+        if not _recent(at, previous) or ("volume" in packet and (delta is None or delta < 0)):
             bar.complete = False
-        price, price_at = self.prices.get("31", (None, None))
+        price, price_at = self.prices.get("last", (None, None))
         if delta and delta > 0:
             if price and _recent(at, price_at):
                 bar.trade(price, delta)
@@ -224,14 +171,3 @@ class Minute:
             self.value / self.volume if self.volume else None,
             self.complete and self.volume > 0,
         )
-
-
-def decode(message):
-    packet = json.loads(message, parse_float=Decimal)
-    if not isinstance(packet, dict):
-        raise BrokerError("Invalid IBKR streaming response.")
-    if packet.get("topic") == "sts" and packet.get("args", {}).get("authenticated") is False:
-        raise BrokerError("IBKR authentication expired. Reconnect at the gateway.")
-    if packet.get("error") or packet.get("topic") == "error":
-        raise BrokerError("IBKR rejected a feed request. Check permissions and contracts.")
-    return packet

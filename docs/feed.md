@@ -1,6 +1,14 @@
 # IBKR streaming and qualification
 
-The Client Portal Web API provides **sampled market updates**. This implementation records the stream for observation and measures whether it agrees with the unadjusted Massive minute history used by the scanner. A broker login, market data rights and completed evidence are still required. Starting the feed never submits an order.
+The TWS API provides **sampled market updates**. This implementation records the stream for observation and measures whether it agrees with the unadjusted Massive minute history used by the scanner. A broker login, market data rights and completed evidence are still required. Starting the feed never submits an order.
+
+## Manage the watchlist
+
+Open **Scanner → Add symbol**. Search by company name or exact ticker, select the result and choose **Add to watchlist**. The worker waits for a verified IBKR connection, requests contract details for the exact ticker on SMART in USD, then subscribes on the same TWS socket. Only a unique stock or ETF match is accepted. Pacing and market data permissions apply. A failed lookup can be retried or removed. New symbols without a configured sector are for observation only.
+
+Select a symbol and choose **Archive** to stop its subscription. The worker calls `cancelMktData`, saves the partial minute when available and keeps other subscriptions open. After an interruption, it checks subscriptions retained by Gateway against the latest list, including an empty list. Under **Archived**, select a symbol and a New York date to inspect past bars. **Restore** resumes observation without filling the gap. No container restart is needed. Watchlist edits are locked during a paper run or while strategy exposure remains.
+
+PostgreSQL stores watchlist membership and minute bars. The worker writes sampled updates to Parquet in S3 or local RustFS. Chart history and coverage span compatible TWS revisions for the same contract, account, profile, storage location and units. The [Gateway migration](IB-Gateway-Migration-PRD.md) starts a separate history from the Web API recordings. Each active list change creates a separate feed plan for qualification and strategy checks. A change during a frozen experiment interrupts that evaluation. The chart can show earlier bars that are ineligible for the new plan.
 
 ## Before collecting evidence
 
@@ -21,23 +29,23 @@ services:
 
 | Setting | Effect |
 |---|---|
-| `FEED_CONIDS` | Comma-separated symbol and contract pairs. Empty disables the stream. Repeated symbols, repeated IDs and more than 85 contracts are rejected. |
+| `FEED_CONIDS` | Initial symbol and contract pairs for an empty watchlist. After import, use the scanner to manage the list. Archived entries stay archived on restart. Up to 85 active symbols, with unique tickers and contract IDs. |
 | `FEED_START` | First date eligible for the frozen 20 full XNYS sessions. Empty permits observation without qualification. The mapping must exist in the journal before the first open. |
-| `FEED_VOLUME_MULTIPLIER` | Set to 1 for cumulative shares or 100 for confirmed 100-share lots in IBKR field 7762. Omission leaves the units unconfirmed and blocks qualification. |
+| `FEED_VOLUME_MULTIPLIER` | Set to 1 for cumulative shares or 100 for confirmed 100-share lots in TWS cumulative volume. Omission leaves the units unconfirmed and blocks qualification. |
 | `BENCHMARK` | Primary market benchmark, default SPY. Include this symbol in the contracts. |
 | `SECTORS` | Symbol-to-sector assignments used by the scanner. The benchmark uses the reserved label Benchmark. |
 
 Changing the contract set or order, benchmark, sectors, account, profile, store, strategy, mapping, thresholds, units or dates changes the mapping digest. A new mapping needs its own future evidence window. Select a new start date when invalidating a completed cohort.
 
-4. Start the worker, sign in to the local gateway and connect from Accounts **before** the regular session. If the scheduled start has already passed, choose a new future window and preserve the previous results. The worker requires the authenticated, allowlisted and reconciled broker state. The WebSocket uses the same local gateway through `wss://HOST:PORT/v1/api/ws`. It verifies the trusted TLS chain or the configured certificate pin before upgrading, with no HTTP proxy. It relies on the authenticated Client Portal Gateway session. Direct OAuth access to a public IBKR endpoint is unsupported.
-5. Verify each line on the scanner. The worker subscribes via `smd` to symbol, entitlement, last trade, bid, ask and cumulative volume. It prioritizes configured holdings and orders, then benchmarks. It reserves up to 60 new requests in a rolling 600-second period even after restart. Large lists or repeated reconnects require additional lead time. Respect the actual account's available lines and include external TWS usage in capacity planning.
+4. Start the worker, sign in to the local gateway and connect from Accounts **before** the regular session. If the scheduled start has already passed, choose a new future window and preserve the previous results. The worker requires the authenticated, allowlisted and reconciled broker state. The worker shares the verified TWS session.
+5. Verify each line on the scanner. The worker subscribes via `reqMktData` after checking each contract. It tracks entitlement, last trade, bid, ask and cumulative volume. It prioritizes configured holdings and orders, then benchmarks. It reserves up to 60 new requests in a rolling 600-second period even after restart. Large lists or repeated reconnects require additional lead time. Respect the actual account's available lines and include external TWS usage in capacity planning.
 
 ## Interpretation
 
-- Field 6509 must indicate real-time data. Delayed, frozen, incomplete, missing and wrong-symbol updates cannot supply an eligible quote. Bid, ask and last each have an independent clock. The oldest timestamp determines quote age. The dashboard marks data stale after five seconds. The strategy requires a two-sided quote at most two seconds old.
-- Source time is the IBKR update timestamp, in UTC milliseconds. It is a market-data update time and cannot establish exchange execution sequencing. The archive also records local receipt time. Only regular-session updates form bars. Early closes and daylight saving use the XNYS calendar. Gaps longer than five seconds, incomplete volume and resets invalidate affected minutes. A missing minute is never filled with an invented price.
+- TWS market data type 1 must confirm real-time data. Delayed, frozen, incomplete, missing and wrong-symbol updates cannot supply an eligible quote. Bid, ask and last each have an independent clock. The oldest timestamp determines quote age. The dashboard marks data stale after five seconds. The strategy requires a two-sided quote at most two seconds old.
+- The worker timestamps each socket update on receipt in UTC. These timestamps cannot establish exchange trade time. Only regular-session updates form bars. Early closes and daylight saving use the XNYS calendar. Gaps longer than five seconds, incomplete volume and resets invalidate affected minutes. A missing minute is never filled with an invented price.
 - OHLC and VWAP are estimates from sampled trades. The worker weights each last price by the observed increase in cumulative volume. Aggregating these values is a proxy for true trade VWAP. It can miss trades, redistribute volume between minute boundaries or differ from consolidated history. The mapping must pass measured comparisons before consideration for paper use.
-- PostgreSQL stores normalized closed minutes for the scanner. A separate bounded queue writes allowlisted raw events as compressed immutable Parquet under `market-data/ibkr/smd/`. The publisher reserves S3 capacity with the same exclusive lock used for history downloads. It publishes `manifests/ibkr/` last and records the digest in PostgreSQL. An unavailable bucket or saturated queue leaves an evidence gap. Reconnecting never backfills the original recording from historical bars.
+- PostgreSQL stores normalized closed minutes for the scanner. A separate bounded queue writes allowlisted raw events as compressed immutable Parquet under `market-data/ibkr/tws/`. The publisher reserves S3 capacity with the same exclusive lock used for history downloads. It publishes `manifests/ibkr/` last and records the digest in PostgreSQL. An unavailable bucket or saturated queue leaves an evidence gap. On a detected disconnect the worker saves the current partial minute as incomplete. If it reconnects in the same minute, it archives the new fragment separately and leaves the original bar incomplete. A process crash can still lose buffered updates. Reconnecting never backfills the original recording from historical bars.
 
 ## Compare and review
 

@@ -16,8 +16,8 @@ x-app: &app
   environment: &runtime
     PROFILE: paper
     OTEL_EXPORTER_OTLP_ENDPOINT: http://collector:4318
-    NO_PROXY: "collector,db,rustfs,localhost,127.0.0.1,host.docker.internal"
-    no_proxy: "collector,db,rustfs,localhost,127.0.0.1,host.docker.internal"
+    NO_PROXY: "collector,db,rustfs,localhost,127.0.0.1"
+    no_proxy: "collector,db,rustfs,localhost,127.0.0.1"
   depends_on:
     db:
       condition: service_healthy
@@ -92,10 +92,33 @@ services:
   worker:
     <<: *app
     command: [worker]
-    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks: [default, broker]
     volumes:
       - worker-secrets:/run/arcturus:ro
       - exports:/run/exports
+  ib-gateway:
+    image: ghcr.io/gnzsnz/ib-gateway:10.50.1l@sha256:4fd5f2c8e79139dbb48fa8ea16592efb33fec6d803ab1e6232d765e9877f7425
+    restart: unless-stopped
+    networks: [broker]
+    ports: ["127.0.0.1:5901:5900"]
+    environment:
+      TRADING_MODE: paper
+      READ_ONLY_API: "yes"
+      EXISTING_SESSION_DETECTED_ACTION: secondary
+      RELOGIN_AFTER_TWOFA_TIMEOUT: "no"
+      TWOFA_TIMEOUT_ACTION: exit
+      AUTO_RESTART_TIME: "11:45 PM"
+      TIME_ZONE: America/New_York
+      TZ: America/New_York
+      VNC_SERVER_PASSWORD_FILE: /tmp/vnc-password
+    # Manual broker login. Generate a new local VNC password on each start.
+    command:
+      - /bin/bash
+      - -ec
+      - |
+        umask 077
+        head -c 6 /dev/urandom | base64 > /tmp/vnc-password
+        exec /home/ibgateway/scripts/run.sh
   collector:
     image: otel/opentelemetry-collector-contrib:0.130.1
     command: ["--config=/etc/collector.yaml"]
@@ -117,3 +140,6 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: size=1m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec
+
+networks:
+  broker: {}

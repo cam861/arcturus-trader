@@ -297,7 +297,10 @@ def _prior(symbol, day, minutes, bucket):
 
 def scan(conn, market, current, day, window):
     opening, closing = window
-    rows = {item["symbol"]: feed.bars(conn, item["symbol"], day) for item in market["symbols"]}
+    rows = {
+        item["symbol"]: feed.bars(conn, item["symbol"], day, market["mapping"])
+        for item in market["symbols"]
+    }
     candidates = []
     now = datetime.now(UTC)
     synchronized = {}

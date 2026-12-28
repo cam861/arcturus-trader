@@ -286,7 +286,7 @@ The default Compose stack is web, worker, PostgreSQL and OpenTelemetry Collector
 
 ### Local contract
 
-Docker with Compose and an authenticated IBKR Gateway or TWS session for broker use are the host prerequisites. Fixture replay needs no broker installation or paid model. The following commands are implementation targets.
+Docker with Compose runs the application and IB Gateway. Fixture replay needs no broker login or paid model. The following commands are implementation targets.
 
 ```sh
 docker compose up --build
@@ -310,7 +310,7 @@ Resolve an allowlisted manifest with 1Password CLI or SDK at startup. Supply eac
 
 Use local owner password verification against an Argon2id hash provisioned through 1Password, server-side sessions, HttpOnly SameSite cookies, CSRF protection, rate limits and audited session revocation. Require MFA for production access. Use HTTPS and Secure cookies for remote access. Permit local HTTP only on loopback for fixture and paper development. Never expose the broker socket publicly.
 
-**Broker session dependency.** The app connects to an already authenticated IB Gateway or TWS socket. Support host.docker.internal with a Linux host-gateway mapping and restrict trusted clients. The operator completes broker login and periodic reauthentication through IBKR. A stored password cannot substitute for broker MFA. Surface reauthentication required, send an alert and pause entries until reconciliation. Prove restart and session recovery before unattended operation.
+**Broker session dependency.** The worker connects to [IB Gateway](IB-Gateway-Migration-PRD.md) over the TWS socket API on a private Compose network. The operator completes broker login and periodic reauthentication through IBKR. A stored password cannot substitute for broker MFA. Surface reauthentication required, send an alert and pause entries until reconciliation. Prove restart and session recovery before unattended operation.
 
 ### 8.1 Shared development storage
 

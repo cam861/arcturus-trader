@@ -53,7 +53,7 @@ def continuous(rows, opening):
 
 
 def fx_rate(snapshot):
-    """Use the ledger first, then IBKR's USD-to-AUD rate from this same observation."""
+    """Use fresh TWS account conversion rates, even for currencies without a cash balance."""
     if not snapshot:
         return None
     rates = {c["currency"]: D(c["fx_rate"]) for c in snapshot["cash"] if c["fx_rate"]}
