@@ -1,11 +1,13 @@
 """Read-only counterfactual. Never submit an order, invoke a model, or write a journal row."""
 
+import argparse
 import hashlib
 import io
 import json
 import os
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 from operator import itemgetter
@@ -15,7 +17,7 @@ import httpx
 import pyarrow.parquet as pq
 
 from . import config, db, feed, feed_stream, history, qualification, recovery, risk, strategy
-from .storage import PREFIX, Store
+from .storage import PREFIX, HistoryError, Store
 
 MIN = timedelta(minutes=1)
 HALF = timedelta(milliseconds=500)
@@ -28,13 +30,13 @@ def asof(rows, now):
 
 def rate_at(rates, now):
     r = asof(rates, now)
-    if r and r[2] and timedelta(0) <= now - r[1] <= timedelta(seconds=35):
+    if r and r[2] and r[1] <= r[0] and now - r[1] <= timedelta(seconds=35):
         return D(r[2])
     return None
 
 
 def quote_at(tape, s, now):
-    r = asof(tape[s], now)
+    r = asof(tape.get(s, ()), now)
     if not r or not r[1]:
         return None
     return strategy.valid_quote(
@@ -69,6 +71,8 @@ def candidates(rows, tape, opening, cutoff, closing, baseline, fx, benchmark="SP
                     count,
                 )
                 break
+            if cutoff < end + timedelta(seconds=phase):
+                break
             if not strategy.breakout(sample):
                 continue
             moves = {
@@ -79,14 +83,15 @@ def candidates(rows, tape, opening, cutoff, closing, baseline, fx, benchmark="SP
             peers = [
                 x
                 for k, x in moves.items()
-                if k != s and strategy.classify(k) == strategy.classify(s)
+                if k != s and x is not None and strategy.classify(k) == strategy.classify(s)
             ]
             prior = baseline(s, count)
             price = rate = None
             for delay in range(phase, 45, 4):
-                now = end + timedelta(seconds=delay)
-                if now > cutoff:
+                scan = end + timedelta(seconds=delay)
+                if scan > cutoff:
                     break
+                now = scan
                 q = quote_at(tape, s, now)
                 rate = fx(now)
                 if q and datetime.fromisoformat(q["quoted_at"]) >= end and rate:
@@ -96,6 +101,8 @@ def candidates(rows, tape, opening, cutoff, closing, baseline, fx, benchmark="SP
                 s, sample, price, prior, moves.get(benchmark), mean(peers) if peers else None
             )
             blockers = strategy.filters(ev)
+            if not peers:
+                blockers.append(recovery.peer_gap_reason(rows, s, opening, count))
             if not rate:
                 blockers.append("FX unavailable")
             if not price:
@@ -225,10 +232,9 @@ def replay(rows, tape, opening, cutoff, closing, baseline, fx, benchmark="SPY", 
     }
 
 
-def archive(day, mapping, contracts, opening, closing):
+def archive(day, mapping, contracts, opening, closing, interruptions=()):
     store = Store()
     tape = defaultdict(list)
-    books = {s: feed_stream.Book(s, c, 1) for s, c in contracts.items()}
     prefix = f"market-data/ibkr/tws/date={day}/"
     batches = defaultdict(list)
     for obj in store._objects(prefix):
@@ -242,7 +248,11 @@ def archive(day, mapping, contracts, opening, closing):
         if meta["mapping"] == mapping:
             if meta["key"] != key or meta["sha256"] != digest:
                 raise ValueError("Invalid recording manifest")
-            batches[datetime.fromisoformat(meta["minute"])].append((key, digest))
+            stamp = datetime.fromisoformat(meta["minute"])
+            if stamp.second or stamp.microsecond or not opening <= stamp < closing:
+                raise ValueError("Unexpected recording minute")
+            batches[stamp].append((key, digest))
+    observed = 0
     for stamp in sorted(batches):
         events = []
         for key, digest in batches[stamp]:
@@ -252,16 +262,27 @@ def archive(day, mapping, contracts, opening, closing):
             table = pq.ParquetFile(io.BytesIO(data)).read(columns=["event"])
             if table.schema.metadata[b"mapping"].decode() != mapping:
                 raise ValueError("Wrong recording cohort")
-            events.extend(json.loads(p) for p in table["event"].to_pylist())
-        for v in sorted(events, key=itemgetter("received")):
+            for packet in table["event"].to_pylist():
+                event = json.loads(packet)
+                if event["symbol"] in contracts:
+                    events.append((datetime.fromisoformat(event["received"]), digest, event))
+        observed += bool(events)
+        # A second recording of the same symbol-minute can be a reconnect fragment.
+        # Old archives have no connection ID. Never splice sparse sides across fragments.
+        books = {}
+        for received, digest, v in sorted(events, key=itemgetter(0)):
             s = v["symbol"]
-            if s not in books:
-                continue
-            book = books[s]
             at = datetime.fromisoformat(v["at"])
-            received = datetime.fromisoformat(v["received"])
-            if not stamp <= at < stamp + MIN or not opening <= at < closing:
+            if not stamp <= at < stamp + MIN or received < at:
                 raise ValueError("Unexpected recording timestamp")
+            generation = bisect_right(interruptions, received)
+            if generation != bisect_right(interruptions, at):
+                continue  # Arrived after loss of the original connection.
+            fragment = digest, generation
+            if s not in books or books[s][0] != fragment:
+                books[s] = (fragment, feed_stream.Book(s, contracts[s], 1))
+                tape[s].append((received, None, None, None, contracts[s]))
+            book = books[s][1]
             book.update(
                 {
                     **v["fields"],
@@ -277,12 +298,15 @@ def archive(day, mapping, contracts, opening, closing):
                 q = book.quote()
                 qt = datetime.fromisoformat(q["at"]) if q["at"] and q["realtime"] else None
                 tape[s].append((received, qt, q["bid"], q["ask"], v["conid"]))
-    if not batches or not all(tape[s] for s in contracts):
+    if not observed:
         raise ValueError("Missing paper recordings")
-    return tape, len(batches)
+    for symbol, ticks in tape.items():
+        ticks.extend((at, None, None, None, contracts[symbol]) for at in interruptions)
+        ticks.sort(key=itemgetter(0))
+    return tape, observed
 
 
-def report(day):
+def report(day, *, stored_only=False):
     opening, closing = qualification.window(day)
     if not config.FORWARD or config.LIVE or datetime.now(UTC) < closing + timedelta(minutes=17):
         raise ValueError("Requires a completed session and the paper simulation.")
@@ -305,6 +329,14 @@ def report(day):
         names = recovery.universe(definition["contracts"], benchmark) + [benchmark]
         contracts = {s: definition["contracts"][s] for s in names}
         raw = {s: feed.bars(conn, s, day, plan["mapping"]) for s in names}
+        interruptions = [
+            r["at"]
+            for r in conn.execute(
+                """SELECT at FROM feed_incidents WHERE mapping=%s AND at >= %s AND at < %s
+                ORDER BY at""",
+                (plan["mapping"], opening, closing),
+            )
+        ]
         rates = [
             (
                 r["at"],
@@ -317,22 +349,46 @@ def report(day):
                 (definition["account"], opening - MIN, closing),
             )
         ]
-    tape, count = archive(day, plan["mapping"], contracts, opening, closing)
+    tape, count = archive(day, plan["mapping"], contracts, opening, closing, interruptions)
     rows = {}
-    with httpx.Client(
-        headers={"Authorization": f"Bearer {config.secret('massive_key').strip()}"},
-        timeout=30,
-        follow_redirects=False,
-    ) as client:
+    issues, gaps = {}, {}
+    expected = (closing - opening) // MIN
+    store = Store()
+    source = (
+        nullcontext()
+        if stored_only
+        else httpx.Client(
+            headers={"Authorization": f"Bearer {config.secret('massive_key').strip()}"},
+            timeout=30,
+            follow_redirects=False,
+        )
+    )
+    with source as client:
         for s in names:
-            dates = [day.isoformat()]
-            result = history._get(client, s, "minute", False, dates)
-            data = history._bars(result, s, "minute", dates)[dates[0]]
+            if stored_only:
+                try:
+                    _, data = qualification.reference(store, s, day)
+                except FileNotFoundError:
+                    issues[s] = "missing"
+                    data = []
+                except (HistoryError, OSError, ValueError, KeyError, TypeError):
+                    issues[s] = "unverified"
+                    data = []
+            else:
+                dates = [day.isoformat()]
+                result = history._get(client, s, "minute", False, dates)
+                data = history._bars(result, s, "minute", dates)[dates[0]]
             replace = [
                 {**r, "at": r["event_time"], "complete": True, "source": "Massive"}
                 for r in data
                 if r["vwap"] and r["volume"] > 0
             ]
+            times = {r["at"] for r in replace}
+            if not times:
+                issues.setdefault(s, "missing")
+            elif len(times) < expected:
+                issues[s] = "partial"
+                gaps[s] = [i for i in range(expected) if opening + i * MIN not in times]
             rows[s] = recovery.combine(raw[s], replace)
     result = replay(
         rows,
@@ -347,14 +403,33 @@ def report(day):
     return {
         **result,
         "recorded_minutes": count,
-        "expected_minutes": (closing - opening) // MIN,
+        "expected_minutes": expected,
+        "raw_complete_minutes": {s: sum(r["complete"] for r in raw[s]) for s in names},
+        "replay_complete_minutes": {s: sum(r["complete"] for r in rows[s]) for s in names},
+        "missing_quote_archives": [s for s in names if not any(t[1] for t in tape[s])],
+        "stored_only": stored_only,
+        "reference_issues": issues,
+        "reference_gaps": gaps,
         "repair_source": "Massive unadjusted, assumed available at minute close",
         "fx_snapshots": len(rates),
+        "fx_seconds_covered": sum(
+            rate_at(rates, opening + timedelta(seconds=i)) is not None
+            for i in range(expected * 60)
+        ),
+        # Only the last pre-open observation can be usable at the bell.
+        "usable_fx_snapshots": sum(
+            rate_at(rates, t) is not None
+            for t in {max(at, opening) for at, _, _ in rates if at < closing}
+        ),
         "virtual_start_aud": str(risk.ALLOCATION),
     }
 
 
 if __name__ == "__main__":
-    import sys
-
-    print(json.dumps(report(date.fromisoformat(sys.argv[1])), default=str))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("day", type=date.fromisoformat)
+    parser.add_argument(
+        "--stored-only", action="store_true", help="Read stored Massive references only"
+    )
+    args = parser.parse_args()
+    print(json.dumps(report(args.day, stored_only=args.stored_only), default=str))

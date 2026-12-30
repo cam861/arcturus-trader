@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 
 from . import config, db, strategy
 from .broker import BrokerError, RequestError, gateway
+from .history import NY
 
 VERSION = "ibkr-trades-repair-1"
 MIN = timedelta(minutes=1)
@@ -45,6 +46,26 @@ def combine(raw, repairs):
     return [by_time[t] for t in sorted(by_time)]
 
 
+def gap_reason(rows, opening, count):
+    for i in range(count):
+        minute = opening + i * MIN
+        if i >= len(rows) or rows[i]["at"] != minute or not rows[i]["complete"]:
+            return f"Missing or incomplete {minute.astimezone(NY):%H:%M} ET bar"
+    return None
+
+
+def peer_gap_reason(rows, symbol, opening, count):
+    sector = strategy.classify(symbol)
+    gaps = [
+        f"{peer} ({reason})"
+        for peer, series in rows.items()
+        if peer != symbol
+        and strategy.classify(peer) == sector
+        and (reason := gap_reason(series, opening, count))
+    ]
+    return "No usable sector peer" + (" · " + ", ".join(gaps) if gaps else "")
+
+
 def overlay(conn, mapping, rows, opening, end):
     if not enabled():
         return rows
@@ -52,8 +73,10 @@ def overlay(conn, mapping, rows, opening, end):
     for r in conn.execute(
         """SELECT symbol, at, op AS open, hi AS high, lo AS low, cl AS close, volume,
          vwap, true AS complete, source, digest, received_at FROM forward_repairs
-         WHERE mapping=%s AND at>=%s AND at<%s AND received_at<=clock_timestamp()""",
-        (mapping, opening, end),
+         WHERE mapping=%s AND at>=%s AND at<%s AND source=%s AND factor IN (1,100)
+         AND received_at BETWEEN at + interval '1 minute' AND %s
+         AND received_at<=clock_timestamp()""",
+        (mapping, opening, end, VERSION, end),
     ):
         fixes.setdefault(r["symbol"], []).append(r)
     return {s: combine(data, fixes.get(s, [])) for s, data in rows.items()}

@@ -1,5 +1,7 @@
 # IBKR streaming and qualification
 
+For the Mac recovery build, use the [combined paper validation and rollback guide](forward-validation.md).
+
 The TWS API provides **sampled market updates**. This implementation records the stream for observation and measures whether it agrees with the unadjusted Massive minute history used by the scanner. A broker login, market data rights and completed evidence are still required. Starting the feed never submits an order.
 
 ## Manage the watchlist

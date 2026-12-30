@@ -565,12 +565,13 @@ def _day(conn, store, mapping, plan, session, issues, checked):
             issues.add("No IBKR recording for one or more sessions")
         for row in live:
             digest = row["archive"]
-            if digest not in checked:
+            key = (row["at"], digest)
+            if key not in checked:
                 try:
-                    checked[digest] = _recorded(store, mapping, row["at"], digest)
+                    checked[key] = _recorded(store, mapping, row["at"], digest)
                 except FileNotFoundError:
-                    checked[digest] = False
-            if not checked[digest]:
+                    checked[key] = False
+            if not checked[key]:
                 issues.add("Missing or unverified raw recordings")
         result, close, vwap = qualification.compare(symbol, session, live, ref, revision)
         result["interruptions"] = disruption
@@ -631,6 +632,7 @@ def qualify(conn):
             if issues or any(
                 row["expected"] != row["observed"]
                 or row["divergent"]
+                or row["observed_fills"] is None
                 or row["close_bps"] > plan["thresholds"]["close_bps"]
                 or row["vwap_bps"] > plan["thresholds"]["vwap_bps"]
                 or abs(row["volume_pct"]) > plan["thresholds"]["volume_pct"]

@@ -1,7 +1,7 @@
 """Pinned historical features and IBKR/Massive observation compatibility."""
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
 from math import ceil
@@ -166,12 +166,18 @@ def _signals(rows, opened):
     return signals
 
 
-def _paired(rows, signals):
+def _paired(rows, signals, closed):
     """One share, next minute open to last regular close. Reference diagnostic only."""
     if not signals:
         return {"net": "0", "drawdown": "0", "turnover": "0", "slippage": "0"}
     after = [r for r in rows if r["at"].isoformat() > min(signals)]
-    if not after:
+    minute = timedelta(minutes=1)
+    if (
+        not after
+        or after[0]["at"] != datetime.fromisoformat(min(signals)) + minute
+        or after[-1]["at"] != closed - minute
+        or not all(r.get("complete", True) for r in (after[0], after[-1]))
+    ):
         return None
     entry, exit_price = after[0]["open"], after[-1]["close"]
     high, dd = entry, Decimal(0)
@@ -191,7 +197,7 @@ def _paired(rows, signals):
 
 def compare(symbol: str, session: date, live: list, ref: list, revision: str):
     """Return signed errors alongside per-symbol diagnostics. Do not fill missing minutes."""
-    opened, _ = window(session)
+    opened, closed = window(session)
     observed = {row["at"]: row for row in live if row["complete"]}
     matched = 0
     close, vwap = [], []
@@ -238,8 +244,11 @@ def compare(symbol: str, session: date, live: list, ref: list, revision: str):
         "volume_pct": float(volume) if volume is not None else None,
         "worst_close_bps": float(max(close, key=abs)) if close else None,
         "worst_vwap_bps": float(max(vwap, key=abs)) if vwap else None,
-        "common_fills": {"live": _paired(ref, left), "reference": _paired(ref, right)},
-        "observed_fills": _paired(live, left),
+        "common_fills": {
+            "live": _paired(ref, left, closed),
+            "reference": _paired(ref, right, closed),
+        },
+        "observed_fills": _paired(live, left, closed),
         "valid": valid and total > 0 and contiguous(ref, opened, 390),
     }
     return day, close, vwap

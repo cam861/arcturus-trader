@@ -10,8 +10,8 @@ x-analyst: &analyst
   AI_CACHED_PER_M: "0.075"
   AI_OUTPUT_PER_M: "4.50"
   # Shared across both books. Resets follow UTC.
-  AI_DAILY_USD: "0.25"
-  AI_MONTHLY_USD: "3.00"
+  AI_DAILY_USD: "2.50"
+  AI_MONTHLY_USD: "30.00"
 
 services:
   bootstrap:

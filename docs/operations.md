@@ -45,7 +45,7 @@ In **Decisions**, inspect the timeline or graph, evidence dates and digests, ris
 
 ## GPT-5.4 mini for paper UAT
 
-The [paper AI overlay](../compose.paper-ai.yaml) selects `gpt-5.4-mini-2026-03-17`. Books C and D share **US$0.25 per UTC day and US$3 per UTC calendar month** in this deployment. The app uses the [standard OpenAI prices](https://developers.openai.com/api/docs/models/gpt-5.4-mini) of US$0.75 per million uncached input tokens, US$0.075 per million cached input tokens and US$4.50 per million output tokens. Check the rate card when pricing changes. These app limits exclude other uses of the OpenAI project.
+The [paper AI overlay](../compose.paper-ai.yaml) selects `gpt-5.4-mini-2026-03-17`. Books C and D share **US$2.50 per UTC day and US$30 per UTC calendar month** in this deployment. The app uses the [standard OpenAI prices](https://developers.openai.com/api/docs/models/gpt-5.4-mini) of US$0.75 per million uncached input tokens, US$0.075 per million cached input tokens and US$4.50 per million output tokens. Check the rate card when pricing changes. These app limits exclude other uses of the OpenAI project.
 
 The overlay enables paid inference and records permission to share derived indicators for this paper UAT. **Paid calls can begin during observation, before Start.** The request contains a random ID, expiry, book, numeric context and instructions. D also includes rank, count and open risk. It omits account IDs and raw bars. Each review uses a strict JSON schema, no tools and a 512-token completion limit.
 

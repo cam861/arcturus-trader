@@ -42,6 +42,31 @@ def test_correction_resets_baseline_and_stale_last_does_not_mark():
     assert not strategy.valid_quote({**b.quote(), "fresh": True}, t)
 
 
+def test_volume_without_recent_last_preserves_events_but_cannot_create_a_bar():
+    from queue import Queue
+
+    from trader import feed
+
+    book = feed_stream.Book("IBM", "1", 1)
+    minute = START + 5 * MIN
+    # A last price nine seconds before the minute and two later volume changes.
+    for offset, fields in [
+        (-9, {"last": 10, "volume": 100}),
+        (0, {"bid": 9, "ask": 11}),
+        (12, {"volume": 110}),
+        (42, {"volume": 120}),
+    ]:
+        t = minute + timedelta(seconds=offset)
+        book.update({"symbol": "IBM", "conid": "1", "at": t, "mode": 1, **fields}, t, (START, END))
+    symbol, bar = book.close()
+    assert bar.observed == 20 and bar.volume == 0 and bar.open is None
+    assert "stale_last" in bar.faults and not bar.complete
+    conn, queue = MagicMock(), Queue()
+    feed._persist(conn, "frozen", 1, queue, [(symbol, bar)])
+    conn.execute.assert_not_called()
+    assert queue.get_nowait() == ("frozen", minute, [("IBM", bar)])
+
+
 def test_merge_prefers_original_and_cannot_change_raw(monkeypatch):
     rows = [{"at": START, "complete": False}, {"at": START + MIN, "complete": True}]
     before = [r.copy() for r in rows]
@@ -269,3 +294,133 @@ def test_original_complete_and_wrong_mapping_cannot_be_used_as_repairs():
     assert "INSERT INTO forward_repairs" in sql and "ON CONFLICT DO NOTHING" in sql
     assert values[:3] == ("frozen", "ANT", gap)
     assert len(values) == sql.count("%s")
+
+
+def test_overlay_respects_verified_source_receipt_and_journal_warning():
+    import os
+
+    import psycopg
+    from psycopg.rows import dict_row
+
+    from trader import db, feed
+
+    dsn = os.getenv("WATCHLIST_TEST_DSN")
+    if not dsn:
+        pytest.skip("Set WATCHLIST_TEST_DSN for PostgreSQL recovery checks")
+    with psycopg.connect(dsn, row_factory=dict_row) as conn:
+        conn.execute("SET search_path TO pg_temp")
+        for ddl in (db.SCHEMA, feed.SCHEMA, recovery.SCHEMA):
+            conn.execute(ddl)
+        conn.execute("INSERT INTO control(profile) VALUES('paper')")
+        conn.execute("INSERT INTO feed_plans(mapping, definition) VALUES ('frozen','{}')")
+        boundary = START + 20 * MIN
+        for symbol, source, factor, received in (
+            ("IBM", recovery.VERSION, 1, boundary),
+            ("MSFT", "Massive", 1, boundary),
+            ("SPY", recovery.VERSION, 10, boundary),
+            ("ANT", recovery.VERSION, 1, boundary + timedelta(seconds=46)),
+        ):
+            conn.execute(
+                """INSERT INTO forward_repairs(mapping,symbol,at,source,reason,digest,factor,
+                op,hi,lo,cl,volume,vwap,received_at)
+                VALUES('frozen',%s,%s,%s,'missing','test',%s,1,1,1,1,1,1,%s)""",
+                (symbol, START + 5 * MIN, source, factor, received),
+            )
+        raw = {s: [] for s in ("IBM", "MSFT", "SPY", "ANT")}
+        merged = recovery.overlay(conn, "frozen", raw, START, boundary + timedelta(seconds=45))
+        assert [s for s in merged if merged[s]] == ["IBM"]
+        assert merged["IBM"][0]["received_at"] == boundary
+        assert not any(raw.values()) and not feed.bars(conn, "IBM", START.date(), "frozen")
+        assert not any(recovery.overlay(conn, "other", raw, START, END).values())
+        banner = recovery.coverage(raw, START, 20, "SPY", True, boundary, END, {})
+        for _ in range(2):
+            recovery.status(conn, db.control(conn), banner)
+        assert conn.execute("SELECT action,detail FROM events").fetchall() == [
+            {"action": "scanner.unavailable", "detail": banner["message"]}
+        ]
+
+
+@pytest.fixture
+def ibm_gap(monkeypatch):
+    monkeypatch.setenv("SECTORS", "SPY:Benchmark,IBM:Tech,AAPL:Tech,GM:Auto,F:Auto")
+    rows = {
+        s: [
+            {
+                "at": START + i * MIN,
+                "complete": True,
+                "open": D(10),
+                "close": D(11 if i == 19 and s in ("IBM", "AAPL", "GM") else 10),
+                "high": D(11 if i == 19 else 10),
+                "low": D(9),
+                "volume": D(10),
+                "vwap": D(10),
+            }
+            for i in range(20)
+        ]
+        for s in ("SPY", "IBM", "AAPL", "GM", "F")
+    }
+    del rows["IBM"][5]
+    return rows
+
+
+def test_missing_peer_only_blocks_its_sector_and_flat_peer_is_valid(ibm_gap):
+    now = START + 20 * MIN + timedelta(seconds=4)
+    rows = ibm_gap
+    tape = {s: [(now, now, "10.99", "11", "1")] for s in ("GM", "AAPL")}
+    signals, gaps = forward_replay.candidates(
+        rows, tape, START, now, END, lambda *_: {"samples": 20, "volume": 150}, lambda _: D("1.5")
+    )
+    assert gaps == {"IBM": 5}
+    assert [s["symbol"] for s in signals if s["ai_eligible"]] == ["GM"]
+    assert next(s for s in signals if s["symbol"] == "AAPL")["blockers"] == [
+        "Missing sector bps",
+        "No usable sector peer · IBM (Missing or incomplete 09:35 ET bar)",
+    ]
+    quote = {
+        "at": now.isoformat(),
+        "bid": "10.99",
+        "ask": "11",
+        "realtime": True,
+        "fresh": True,
+        "conid": "1",
+    }
+    banner = recovery.coverage(rows, START, 20, "SPY", True, now, END, {"GM": quote})
+    assert banner["level"] == "degraded" and "peer gap (1)" in banner["message"]
+
+
+def test_live_scanner_identifies_opening_gap_without_consuming_peer(monkeypatch, ibm_gap):
+    from trader import engine
+
+    now = START + 20 * MIN + timedelta(seconds=4)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(engine, "datetime", Clock)
+    monkeypatch.setattr(strategy, "datetime", Clock)
+    monkeypatch.setattr(engine.feed, "bars", lambda _, s, *_args: ibm_gap[s])
+    monkeypatch.setattr(engine.paper, "snapshot", lambda _: {"running": False})
+    monkeypatch.setattr(engine.paper, "preview", lambda *_: {"quantity": 1})
+    monkeypatch.setattr(engine, "_prior", lambda *_: {"volume": D(150), "samples": 20})
+    quote = {"fresh": True, "realtime": True, "at": now.isoformat(), "bid": "10.99", "ask": "11"}
+    market = {
+        "mapping": "frozen",
+        "symbols": [
+            {**quote, "symbol": s, "conid": str(i)} for i, s in enumerate(reversed(ibm_gap), 1)
+        ],
+    }
+    conn = MagicMock()
+    conn.execute.return_value.rowcount = 1
+    conn.execute.return_value.fetchone.return_value = {"positions": 0, "risk": 0}
+    state = {"broker": {"synced_at": now.isoformat()}, "fx": "1.5"}
+    batch = engine.scan(conn, market, state, START.date(), (START, END))
+    assert [(s["candidate"]["symbol"], s["portfolio"]) for s in batch] == [("GM", "B"), ("GM", "C")]
+    board = {r["symbol"]: r for r in conn.execute.call_args.args[1][0].obj}
+    for symbol in ("IBM", "AAPL"):
+        assert "09:35 ET" in board[symbol]["reason"]
+        assert not board[symbol].get("quantity")
+    assert "IBM" in board["AAPL"]["reason"] and "peer" in board["AAPL"]["reason"]
+    assert board["GM"]["status"] == "breakout"
+    assert len(ibm_gap["IBM"]) == 19

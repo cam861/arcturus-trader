@@ -371,7 +371,8 @@ def scan(conn, market, current, day, window):
                     {
                         "symbol": symbol,
                         "status": "waiting",
-                        "reason": "Waiting for contiguous session bars",
+                        "reason": (recovering and recovery.gap_reason(data, opening, expected))
+                        or "Waiting for contiguous session bars",
                         "at": now.isoformat(),
                         "score": None,
                     },
@@ -461,6 +462,9 @@ def scan(conn, market, current, day, window):
             event = False
         if event and not (end <= now < end + timedelta(seconds=45)):
             reason = "Signal expired"
+        if recovering and not peers and sector not in (None, "Benchmark") and symbol != BENCHMARK:
+            detail = recovery.peer_gap_reason(rows, symbol, opening, expected)
+            reason = f"{reason} · {detail}" if reason else detail
         proposal = {
             "symbol": symbol,
             "sector": sector,

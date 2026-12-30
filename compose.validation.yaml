@@ -1,0 +1,8 @@
+# Apply last on the existing local TWS project, only for the staged app build.
+services:
+  worker:
+    image: arcturus-tws-app:forward-validation
+    pull_policy: never
+  web:
+    image: arcturus-tws-app:forward-validation
+    pull_policy: never

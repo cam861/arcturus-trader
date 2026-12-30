@@ -44,6 +44,7 @@ class Book:
         self.at = None
         self.watermark = None
         self.volume = None
+        self.volume_at = None
         self.prices = {}
         self.current = None
 
@@ -58,6 +59,7 @@ class Book:
             "ask": _text(ask[0]),
             "at": min(times).isoformat() if all(times) else None,
             "updated_at": self.at.isoformat() if self.at else None,
+            "volume_at": self.volume_at.isoformat() if self.volume_at else None,
             "realtime": self.code == 1 and self.verified,
         }
 
@@ -78,6 +80,7 @@ class Book:
         self.at = at if usable else None
         if not usable:
             self.volume = None
+            self.volume_at = None
             self.prices.clear()
             if self.current:
                 self.current.reject("invalid_stream")
@@ -97,6 +100,7 @@ class Book:
             if volume is not None and self.volume is not None:
                 delta = (volume - self.volume) * self.multiplier
             self.volume = volume
+            self.volume_at = at if volume is not None else None
         if not session or not session[0] <= at < session[1]:
             return None
         minute = at.replace(second=0, microsecond=0)
