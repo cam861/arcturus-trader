@@ -93,10 +93,31 @@ export interface State {
     conid: string | null;
     archived: boolean;
     error: string | null;
+    exchange: string | null;
+    sector: string | null;
+    industry: string | null;
+    reference_data: {
+      session: string;
+      market_cap?: number | null;
+      low_52w?: string;
+      high_52w?: string;
+      previous?: {
+        open: string;
+        high: string;
+        low: string;
+        close: string;
+        volume: string;
+      };
+      retrying: boolean;
+    } | null;
   }[];
   run: PaperRun;
   feed: Feed;
   usage: Usage;
+  eligibility?: {
+    level: "unavailable" | "degraded" | "ready";
+    message: string;
+  } | null;
   scanner: Candidate[];
   decisions: Decision[];
   profile: Profile;

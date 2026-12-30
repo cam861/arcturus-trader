@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 
 export type Value = string | null;
 export interface PaperRun {
+  forward: boolean;
   enabled: boolean;
   running: boolean;
   blockers: string[];
@@ -224,12 +225,32 @@ export type Feed = {
   };
 };
 export type Report = {
+  shadow: import("./shadow-stats").ShadowTrade[];
   start: string;
   end: string;
   as_of: string;
   account: Value;
   profile: string;
   version: string;
+  reviews: {
+    id: string;
+    at: string;
+    symbol: string;
+    opinion: string;
+    reason: string;
+    b_status: string;
+    b_net_aud: Value;
+    c_status: string;
+    c_net_aud: Value;
+    c_what_if_aud: Value;
+    c_quantity: number | null;
+    c_floor_override: boolean | null;
+    c_risk_aud: Value;
+    invalidation: Value;
+    decision_reason: string;
+    cost_usd: Value;
+    latency_ms: number;
+  }[];
   executions: {
     execution_id: string;
     symbol: string;

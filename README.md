@@ -91,7 +91,7 @@ FastAPI serves the Vite build. A separate worker uses the same Python image. Pos
 uv sync --locked
 uv run pytest -q
 uv run ruff check trader tests ops
-(cd frontend && npm ci && npm run build)
+(cd frontend && npm ci && node --test tests/*.test.mjs && npm run build)
 docker compose config -q
 docker compose -f compose.yaml -f compose.live.yaml config -q
 ```

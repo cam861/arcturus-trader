@@ -80,7 +80,7 @@ class Book:
             self.volume = None
             self.prices.clear()
             if self.current:
-                self.current.complete = False
+                self.current.reject("invalid_stream")
             return None
         self.watermark = at
         for field in ("last", "bid", "ask"):
@@ -105,14 +105,18 @@ class Book:
             closed = self.close()
             self.current = Minute(minute)
         bar = self.current
-        if not _recent(at, previous) or ("volume" in packet and (delta is None or delta < 0)):
-            bar.complete = False
+        if not _recent(at, previous):
+            bar.reject("tick_gap")
+        # A correction is a new baseline. Never subtract shares or price a reset as a trade.
+        if "volume" in packet and (delta is None or delta < 0):
+            bar.reject("volume_reset" if delta is None else "volume_correction")
         price, price_at = self.prices.get("last", (None, None))
         if delta and delta > 0:
+            bar.observed += delta
             if price and _recent(at, price_at):
                 bar.trade(price, delta)
             else:
-                bar.complete = False
+                bar.reject("stale_last")
         bar.last_update = at
         # Explicit allowlist avoids retaining raw messages with session metadata.
         if len(bar.events) >= 1024:
@@ -137,7 +141,7 @@ class Book:
         if bar is None:
             return None
         if not _recent(bar.at + timedelta(minutes=1), bar.last_update):
-            bar.complete = False
+            bar.reject("end_gap")
         return self.symbol, bar
 
 
@@ -148,9 +152,14 @@ class Minute:
         self.at = at
         self.last_update = None
         self.complete = True
+        self.faults = set()
         self.events = []
         self.open = self.high = self.low = self.close = None
-        self.volume = self.value = Decimal(0)
+        self.volume = self.value = self.observed = Decimal(0)
+
+    def reject(self, fault):
+        self.complete = False
+        self.faults.add(fault)
 
     def trade(self, price: Decimal, volume: Decimal):
         if self.open is None:

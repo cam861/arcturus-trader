@@ -211,6 +211,27 @@ export function Dashboard({ state, controls, message, theme, offline }: Props) {
         </header>
         <div className="mx-auto flex w-full max-w-[1440px] flex-col gap-5 p-4 sm:gap-6 sm:p-6 lg:px-8 lg:pt-8">
           <h1>{pages[page].title}</h1>
+          {state.eligibility &&
+            state.worker_online &&
+            !offline &&
+            !slow &&
+            (state.eligibility.level === "ready" ? (
+              <p role="status" className="text-sm text-muted-foreground">
+                {state.eligibility.message}
+              </p>
+            ) : (
+              <div
+                role="alert"
+                className="rounded-md border border-destructive p-3 text-sm text-destructive"
+              >
+                <strong>
+                  {state.eligibility.level === "unavailable"
+                    ? "Scanner unavailable"
+                    : "Reduced coverage"}
+                </strong>
+                <p>{state.eligibility.message}</p>
+              </div>
+            ))}
           {offline && (
             <Message>
               Console offline. Last known values only. Check IBKR directly.

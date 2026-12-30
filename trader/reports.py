@@ -10,7 +10,7 @@ from decimal import Decimal as D
 from hashlib import sha256
 from statistics import mean
 
-from . import config, db, strategy
+from . import books, config, db, strategy
 from .risk import ALLOCATION, ROUND_TRIP_USD
 
 VERSION = "evaluation-1"
@@ -18,10 +18,12 @@ KINDS = {
     "books",
     "daily",
     "decisions",
+    "reviews",
     "trades",
     "usage",
     "reconciliation",
     "outcomes",
+    "shadow",
     "comparison",
     "executions",
 }
@@ -78,6 +80,9 @@ def summary(days, trades, charges, book):
         fees = charges[(day, book)]
         unresolved = any(t["status"] in ("open", "waiting") for t in positions)
         pending = any(f["cost_usd"] is None for f in fees)
+        if d["settings"].get("forward") == "BC-v1" and book not in ("B", "C"):
+            known = False
+            continue
         if book in ("C", "D") and not d["settings"].get("ai"):
             pending = True
         if pending or unresolved or not d["complete"]:
@@ -115,7 +120,7 @@ def summary(days, trades, charges, book):
     losses = -sum(v for v in net if v < 0)
     return daily, {
         "portfolio": book,
-        "sessions": len(days),
+        "sessions": len(daily),
         "trades": len(net),
         "net_aud": text(equity - ALLOCATION) if known else None,
         "return_pct": text((equity / ALLOCATION - 1) * 100) if known else None,
@@ -195,6 +200,136 @@ def coverage(conn, mapping, window):
     return observed["symbols"] > 0 and observed["minimum"] == expected
 
 
+def forward_reviews(decisions, entries):
+    """One C decision per symbol/session. Keep independent fills and what-ifs distinct."""
+    by_id = {t["decision"]: t for t in entries}
+    controls = {(d["session"], d["symbol"]): d for d in decisions if d["portfolio"] == "B"}
+    rows = []
+    for item in decisions:
+        if item["portfolio"] != "C":
+            continue
+        node = item.get("analyst") or {}
+        evidence = node.get("evidence") or {}
+        opinion = evidence.get("verdict")
+        if opinion not in ("ACCEPT", "PASS"):
+            opinion = (
+                "Not asked"
+                if not node
+                or evidence.get("requested") is False
+                or node.get("reason") == "Mechanical book or earlier rejection"
+                else "No decision"
+            )
+        peer = controls.get((item["session"], item["symbol"]))
+        control = by_id.get(peer["id"]) if peer else None
+        trial = by_id.get(item["id"])
+
+        def outcome(trade, hypothetical=False):
+            if not trade or bool(trade["hypothetical"]) != hypothetical:
+                return None
+            return text(trade["net_aud"]) if trade["status"] == "closed" else None
+
+        def status(trade, decision):
+            if trade and not trade["hypothetical"]:
+                return trade["status"]
+            return decision["verdict"] if decision else "Missing"
+
+        rows.append(
+            {
+                "id": item["id"],
+                "session": item["session"],
+                "at": item["at"],
+                "symbol": item["symbol"],
+                "opinion": opinion,
+                "reason": evidence.get("rationale") or item["reason"],
+                "invalidation": evidence.get("invalidation"),
+                "model": item["model"],
+                "latency_ms": item["latency_ms"],
+                "cost_usd": item["cost_usd"],
+                "b_status": status(control, peer),
+                "b_net_aud": outcome(control),
+                "c_status": status(trial, item),
+                "c_net_aud": outcome(trial),
+                "c_what_if_aud": outcome(trial, True) if opinion == "PASS" else None,
+                "c_quantity": trial["quantity"] if trial and not trial["hypothetical"] else None,
+                "c_risk_aud": text(trial["risk_aud"])
+                if trial and not trial["hypothetical"]
+                else None,
+                "c_floor_override": trial.get("floor_override", False)
+                if trial and not trial["hypothetical"]
+                else None,
+                "decision_status": item["verdict"],
+                "decision_reason": item["reason"],
+            }
+        )
+    return rows
+
+
+def shadow_rows(decisions, entries, as_of):
+    """One row per B filter rejection, including failed risk and unfilled attempts."""
+    ledger = {
+        t["decision"]: t for t in entries if t["portfolio"] == books.SHADOW and t["hypothetical"]
+    }
+    rows = []
+    for d in decisions:
+        shadow = d.get("shadow")
+        if d["portfolio"] != "B" or not shadow:
+            continue
+        setup = d["setup"]
+        trade = ledger.get(d["id"], {})
+        plan = shadow.get("plan") or {}
+        status = trade.get("status", "blocked" if shadow["blocked"] else "unrecorded")
+        reason = shadow["blocked"] or trade.get("reason")
+        if status == "waiting" and as_of >= trade["expiry"]:
+            status, reason = "expired", "No timely executable quote"
+        if status == "open" and as_of >= strategy.hours(d["session"])[1]:
+            status, reason = "unresolved", "No executable exit recorded before the close"
+        closed = status == "closed"
+        fees = ROUND_TRIP_USD * (trade["entry_fx"] + trade["exit_fx"]) / 2 if closed else None
+        mark_pnl = None
+        if status in ("open", "unresolved") and trade.get("mark_fx"):
+            mark_pnl = (
+                trade["mark"] * trade["mark_fx"] - trade["entry"] * trade["entry_fx"]
+            ) * trade["quantity"]
+        checks = shadow["filters"]
+        rows.append(
+            {
+                "id": d["id"],
+                "session": d["session"],
+                "at": d["at"],
+                "bar_end": setup["bar_end"],
+                "symbol": d["symbol"],
+                "sector": setup["sector"],
+                "filters": " · ".join(f["label"] for f in checks),
+                "checks": checks,
+                "status": status,
+                "reason": reason,
+                "equity_aud": shadow.get("equity_aud"),
+                "signal_ask": setup["ask"],
+                "planned_quantity": plan.get("quantity"),
+                "planned_risk_aud": plan.get("risk_aud"),
+                "quantity": trade.get("quantity"),
+                "floor_override": trade.get("floor_override") if trade.get("quantity") else None,
+                "risk_aud": text(trade.get("risk_aud")),
+                "stop": setup["stop"],
+                "target": setup["target"],
+                "entry": text(trade.get("entry")),
+                "entry_at": trade.get("entry_at"),
+                "entry_fx": text(trade.get("entry_fx")),
+                "mark": text(trade.get("mark")),
+                "marked_at": trade.get("marked_at"),
+                "mark_fx": text(trade.get("mark_fx")),
+                "open_aud": text(mark_pnl),
+                "exit": text(trade.get("exit")),
+                "exit_at": trade.get("exit_at"),
+                "exit_fx": text(trade.get("exit_fx")),
+                "fees_aud": text(fees),
+                "gross_aud": text(trade["net_aud"] + fees) if closed else None,
+                "net_aud": text(trade["net_aud"]) if closed else None,
+            }
+        )
+    return rows
+
+
 def build(conn, start, end):
     current = db.control(conn)
     result = {
@@ -225,7 +360,14 @@ def build(conn, start, end):
         )
     result["decisions"] = conn.execute(
         """SELECT id,at,session,symbol,portfolio,verdict,reason,latency_ms,cost_usd::text,
-        strategy,model,trace_id,run_id FROM decisions WHERE session BETWEEN %s AND %s ORDER BY at DESC""",
+        strategy,model,trace_id,run_id,
+        CASE WHEN portfolio='C' THEN jsonb_path_query_first(nodes, '$[*] ? (@.label == "Analyst")')
+        END AS analyst,
+        CASE WHEN portfolio='B' AND evidence ? 'shadow' THEN evidence->'shadow' END AS shadow,
+        CASE WHEN portfolio='B' AND evidence ? 'shadow' THEN jsonb_build_object(
+          'stop', evidence->'stop','target', evidence->'target','ask', evidence->'ask',
+          'sector',evidence->'sector','bar_end',evidence->'bar_end') END AS setup
+        FROM decisions WHERE session BETWEEN %s AND %s ORDER BY at DESC""",
         (start, end),
     ).fetchall()
     entries = conn.execute(
@@ -233,9 +375,17 @@ def build(conn, start, end):
          WHERE v.session BETWEEN %s AND %s ORDER BY d.at DESC""",
         (start, end),
     ).fetchall()
+    result["shadow"] = shadow_rows(result["decisions"], entries, result["as_of"])
+    entries = [r for r in entries if r["portfolio"] != books.SHADOW]
+    result["reviews"] = forward_reviews(result["decisions"], entries)
+    for decision in result["decisions"]:
+        # Preserve the existing flat decisions export.
+        for key in ("analyst", "shadow", "setup"):
+            decision.pop(key, None)
     trades, charges = defaultdict(list), defaultdict(list)
     result["trades"] = []
     for t in entries:
+        t.pop("mark_fx", None)
         t["fees_aud"] = (
             ROUND_TRIP_USD * (t["exit_fx"] + t["entry_fx"]) / 2 if t["status"] == "closed" else None
         )
@@ -256,7 +406,12 @@ def build(conn, start, end):
         daily, stats = summary(days, trades, charges, book)
         result["books"].append(stats)
         result["daily"].extend(daily)
-    result["comparison"] = [compare(result["daily"], high, low) for high, low in ("CB", "DC")]
+    pairs = (
+        ("CB",)
+        if days and all(day["settings"].get("forward") == "BC-v1" for day in days)
+        else ("CB", "DC")
+    )
+    result["comparison"] = [compare(result["daily"], high, low) for high, low in pairs]
     result["reconciliation"] = reconcile(conn, start, end, current["account_digest"])
     result["executions"] = conn.execute(
         """SELECT f.execution_id,i.symbol,i.run_id,f.intent,f.at,f.leg,
@@ -283,6 +438,8 @@ def export(result, kind):
     writer.writeheader()
     for item in rows:
         values = {**meta, **item}
+        if kind == "shadow":
+            values["checks"] = json.dumps(values["checks"], ensure_ascii=False)
         for key, v in values.items():
             if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")):
                 try:

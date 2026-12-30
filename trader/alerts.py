@@ -23,6 +23,9 @@ ACTIONS = (
     "engine.error",
     "analyst.unresolved",
     "feed.interruption",
+    "scanner.unavailable",
+    "scanner.degraded",
+    "scanner.ready",
     "spend.warning",
 )
 

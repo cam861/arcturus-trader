@@ -12,6 +12,7 @@ from ib_async import IB, RequestError, Stock
 
 from . import config
 from .accounts import redact_accounts, valid_account
+from .forward_fx import ForwardFX
 
 # Library diagnostics contain raw accounts, executions and broker messages.
 for namespace in ("ib_async", "eventkit"):
@@ -156,6 +157,7 @@ class Session:
         self.account = account
         self.epoch = epoch
         self.ib = IB()
+        self.forward_fx = ForwardFX(self.ib)
         # We already own account updates. Avoid the library's additional
         # account-summary subscription on a 1102 (data retained) event.
         self.ib.errorEvent -= self.ib._onError
@@ -178,6 +180,7 @@ class Session:
         self.updated[value.tag, value.currency] = time.monotonic()
 
     def _lost(self):
+        self.forward_fx.reset()
         self.ready = False
         self.revision += 1
         self.packets = Queue(maxsize=8192)
@@ -191,6 +194,7 @@ class Session:
             self._lost()
             self.down_since = time.monotonic() if code in (1100, 2110) else None
             if code == 1101:
+                self.forward_fx.reset(dropped=True)
                 self.download = True
                 self.updated.clear()
                 for conid in list(self.tickers):
@@ -241,9 +245,10 @@ class Session:
         started = datetime.now(UTC)
         ib = self.ib
         await ib.reqCurrentTimeAsync()
-        # Account fields can update much less frequently than the socket.
-        # Periodically obtain a full download rather than ageing balances by heartbeat.
-        if self.download or time.monotonic() - self.downloaded_at >= 210:
+        # Virtual books use their own equity and independently aged FX. Keep the
+        # account stream subscribed between snapshots. Re-download on lost data.
+        # Broker execution still requires the periodic full account download.
+        if self.download or (not config.FORWARD and time.monotonic() - self.downloaded_at >= 210):
             if not self.download:
                 ib.client.reqAccountUpdates(False, self.account)
             self.download = False
@@ -275,6 +280,11 @@ class Session:
                 for f in fills
             ],
         }
+        if config.FORWARD:
+            await self.forward_fx.supplement(snapshot)
+            self.verify()
+            if revision != self.revision or self.changed.is_set():
+                raise BrokerError(INCOMPLETE)
         self.ready = True
         return snapshot
 
@@ -302,7 +312,14 @@ class Session:
             or (conid is not None and str(c.conId) != conid)
         ):
             raise InvalidContract("IBKR contract and symbol disagree.")
-        return str(c.conId)
+        # IBKR's industry is the broad group, category is the narrower business.
+        detail = details[0]
+        return str(c.conId), {
+            "exchange": c.primaryExchange,
+            "name": detail.longName,
+            "sector": detail.industry,
+            "industry": detail.category,
+        }
 
     async def subscribe(self, symbol, conid):
         if conid in self.tickers:
@@ -312,7 +329,7 @@ class Session:
             if self.tickers[conid].contract.symbol != symbol:
                 raise InvalidContract("IBKR contract and symbol disagree.")
             return
-        await self.resolve(symbol, conid)
+        _, profile = await self.resolve(symbol, conid)
         stock = Stock(symbol, "SMART", "USD", conId=int(conid))
         ticker = self.ib.reqMktData(stock)
         ticker.marketDataType = 0  # require an explicit real-time entitlement callback
@@ -341,6 +358,7 @@ class Session:
                 self.ib.client.disconnect()
 
         ticker.updateEvent += update
+        return profile
 
 
 class Gateway:

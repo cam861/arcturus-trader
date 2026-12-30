@@ -29,6 +29,7 @@ export function engine(state: State) {
   if (run.running)
     return run.blockers.length ? "Running · Blocked" : "Running · Paper";
   if (run.intents.length) return "Stopped · Managing";
+  if (run.forward) return "Simulation · B + C";
   return run.enabled ? "Paper · Off" : "Read only · Off";
 }
 
@@ -165,6 +166,48 @@ export function Run({ state, controls }: Props) {
     return (
       <Message>Live observation only. Order entry is unavailable.</Message>
     );
+  if (run.forward && !run.intents.length && !run.running && !run.enabled) {
+    const ai =
+      usage.configured &&
+      Number(usage.today) < Number(usage.daily_limit) &&
+      Number(usage.month) < Number(usage.monthly_limit);
+    return (
+      <Card className="gap-4 p-5 shadow-none">
+        <h2>Forward simulation · B + C</h2>
+        <p className="text-sm">
+          The scanner runs automatically during market hours. B follows the
+          rules. C also needs AI approval. IBKR orders are disabled.
+        </p>
+        <Stats
+          values={[
+            ["Worker", state.worker_online ? "Online" : "Offline"],
+            ["IBKR", state.broker_status],
+            ["Feed", feed.status],
+            ["Storage", state.store.ready ? "Ready" : "Check storage"],
+            ["USD/AUD", formatted(state.fx, 4)],
+            ["AI today USD", formatted(usage.today, 5)],
+          ]}
+        />
+        {!ai && (
+          <Message>
+            Check AI configuration and budget. C skips entries without a valid
+            response.
+          </Message>
+        )}
+        <div className="flex gap-5 text-info text-sm">
+          <a className="hover:underline" href="#scanner">
+            Scanner
+          </a>
+          <a className="hover:underline" href="#reports">
+            AI journal
+          </a>
+          <a className="hover:underline" href="#usage">
+            AI usage
+          </a>
+        </div>
+      </Card>
+    );
+  }
   const blocked = Boolean(
     run.blockers.length ||
     !run.enabled ||

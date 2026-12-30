@@ -111,7 +111,7 @@ def features(symbol, rows, quote, prior, market, sector):
         else None
     )
     score = (
-        rv * 100 - spread + (sector or 0) / 10 if rv is not None and spread is not None else None
+        rv * 100 - spread + (sector or D(0)) / 10 if rv is not None and spread is not None else None
     )
 
     def metric(x):
@@ -138,19 +138,39 @@ def features(symbol, rows, quote, prior, market, sector):
     }
 
 
-def filters(evidence):
+# One definition for the entry gate and the historical record. Freeze the values and
+# limits with each decision so future rule changes cannot rewrite its explanation.
+CONTEXT_RULES = (
+    ("samples", "Prior sessions", 5, "", "Need five prior sessions"),
+    ("relative_volume", "Relative volume", 1, "×", "Relative volume below 1×"),
+    ("vwap_distance_bps", "VWAP", 0, "bps", "Close below VWAP"),
+    ("market_bps", "Benchmark", 0, "bps", "Benchmark is negative"),
+    ("sector_bps", "Sector", 0, "bps", "Sector is negative"),
+    ("spread_bps", "Spread", 15, "bps", "Spread unavailable or over 15 bps"),
+)
+
+
+def failed_filters(evidence):
     failures = []
-    for field, minimum, reason in [
-        ("samples", 5, "Need five prior sessions"),
-        ("relative_volume", 1, "Relative volume below 1×"),
-        ("vwap_distance_bps", 0, "Close below VWAP"),
-        ("market_bps", 0, "Benchmark is negative"),
-        ("sector_bps", 0, "Sector is negative"),
-    ]:
-        if evidence.get(field) is None:
-            failures.append(f"Missing {field.replace('_', ' ')}")
-        elif D(evidence[field]) < minimum:
-            failures.append(reason)
-    if evidence.get("spread_bps") is None or D(evidence["spread_bps"]) > 15:
-        failures.append("Spread unavailable or over 15 bps")
+    for key, label, limit, unit, reason in CONTEXT_RULES:
+        value = evidence.get(key)
+        ceiling = key == "spread_bps"
+        if value is None or (D(value) > limit if ceiling else D(value) < limit):
+            failures.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "value": str(value) if value is not None else None,
+                    "required": "≤" if ceiling else "≥",
+                    "limit": limit,
+                    "unit": unit,
+                    "reason": reason
+                    if value is not None or ceiling
+                    else f"Missing {key.replace('_', ' ')}",
+                }
+            )
     return failures
+
+
+def filters(evidence):
+    return [item["reason"] for item in failed_filters(evidence)]

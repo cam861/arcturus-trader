@@ -1,9 +1,11 @@
 """Isolated quote-based research books. No access to a broker transport."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal as D
 
-from . import risk
+from . import config, risk
+
+SHADOW = "S"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS experiment_days(
@@ -29,11 +31,15 @@ CREATE TABLE IF NOT EXISTS virtual_trades(
     entry_at timestamptz, entry_fx numeric, risk_aud numeric, mark numeric, marked_at timestamptz,
     exit_at timestamptz, exit numeric, exit_fx numeric, reason text, net_aud numeric, turnover_aud numeric
 );
+ALTER TABLE virtual_trades ADD COLUMN IF NOT EXISTS mark_fx numeric;
+ALTER TABLE virtual_trades ADD COLUMN IF NOT EXISTS floor_override boolean NOT NULL DEFAULT false;
 CREATE INDEX IF NOT EXISTS virtual_active ON virtual_trades(status) WHERE status IN ('open','waiting');
 """
 
 
 def enqueue(conn, candidate, portfolio, accepted, tight=False):
+    if portfolio == SHADOW and (not config.FORWARD or accepted or tight):
+        raise ValueError("The shadow portfolio only accepts hypothetical forward signals.")
     if not candidate.get("target") or not candidate.get("sector") or not candidate.get("fx"):
         return
     target = D(candidate["target"])
@@ -57,7 +63,8 @@ def enqueue(conn, candidate, portfolio, accepted, tight=False):
 
 
 def capacity(conn, book, sector, day, fx):
-    # No paper holdings, other experiments or hypothetical trades can consume this book.
+    # S compounds its own rejections. Legacy what-ifs never consume B/C capital.
+    hypothetical = book == SHADOW
     week = day - timedelta(days=day.weekday())
     totals = conn.execute(
         """SELECT
@@ -66,19 +73,19 @@ def capacity(conn, book, sector, day, fx):
         coalesce(sum(net_aud) FILTER (WHERE session<%s),0) AS week_pnl,
         coalesce(-sum(least(net_aud,0)) FILTER (WHERE session=%s),0) AS day_loss,
         coalesce(-sum(least(net_aud,0)) FILTER (WHERE session>=%s),0) AS week_loss
-        FROM virtual_trades WHERE portfolio=%s AND NOT hypothetical AND status='closed'
+        FROM virtual_trades WHERE portfolio=%s AND hypothetical=%s AND status='closed'
         AND session IN (
             SELECT prior.session FROM experiment_days prior JOIN experiment_days current_day
               ON current_day.session=%s AND prior.session<=current_day.session
               AND (prior.mapping,prior.strategy,prior.model,prior.settings) IS NOT DISTINCT FROM
                   (current_day.mapping,current_day.strategy,current_day.model,current_day.settings)
         )""",
-        (day, week, day, week, book, day),
+        (day, week, day, week, book, hypothetical, day),
     ).fetchone()
     active = conn.execute(
-        """SELECT * FROM virtual_trades WHERE portfolio=%s AND NOT hypothetical
+        """SELECT * FROM virtual_trades WHERE portfolio=%s AND hypothetical=%s
             AND status='open'""",
-        (book,),
+        (book, hypothetical),
     ).fetchall()
     if any(r["session"] != day for r in active):
         raise risk.PaperError("Earlier session has unresolved simulated exposure.")
@@ -92,8 +99,8 @@ def capacity(conn, book, sector, day, fx):
     return risk.Capacity(
         equity,
         equity - gross,
-        min(allocation, allocation + totals["day_pnl"]),
-        min(allocation, allocation + totals["week_pnl"]),
+        allocation + (totals["day_pnl"] if config.FORWARD else min(0, totals["day_pnl"])),
+        allocation + (totals["week_pnl"] if config.FORWARD else min(0, totals["week_pnl"])),
         totals["day_loss"],
         totals["week_loss"],
         sum(r["risk_aud"] for r in active),
@@ -103,10 +110,37 @@ def capacity(conn, book, sector, day, fx):
     )
 
 
+def shadow_plan(conn, signal, failures, now):
+    """Audit a rejected B decision once. Only the strategy filters may be waived."""
+    if not config.FORWARD or signal["portfolio"] != "B" or not failures:
+        return None
+    candidate = signal["candidate"]
+    item = {"version": 1, "filters": failures, "blocked": signal["blocked"]}
+    if item["blocked"]:
+        return item
+    if any(f["value"] is None for f in failures):
+        item["blocked"] = "Incomplete filter inputs"
+        return item
+    try:
+        risk.check_quote(candidate, now)
+        if not candidate.get("target") or not candidate.get("fx"):
+            raise risk.PaperError("Missing target or FX")
+        day = date.fromisoformat(candidate["session"])
+        fx = D(candidate["fx"])
+        cap = capacity(conn, SHADOW, candidate["sector"], day, fx)
+        item["equity_aud"] = str(cap.equity)
+        item["plan"] = risk.size(cap, D(candidate["ask"]), D(candidate["stop"]), fx, forward=True)
+    except risk.PaperError as exc:
+        item["blocked"] = str(exc)
+    return item
+
+
 def step(conn, quotes, fx, day, close):
     now = datetime.now(UTC)
     for row in conn.execute("""SELECT * FROM virtual_trades WHERE status IN ('waiting','open')
             ORDER BY after_at FOR UPDATE""").fetchall():
+        if row["portfolio"] == SHADOW and not config.FORWARD:
+            continue
         key = row["decision"]
         waiting = row["status"] == "waiting"
         if waiting and (now >= row["expiry"] or row["session"] != day):
@@ -130,7 +164,7 @@ def step(conn, quotes, fx, day, close):
                 ):
                     raise risk.PaperError("Outside executable entry window.")
                 cap = capacity(conn, row["portfolio"], row["sector"], day, fx)
-                size = risk.size(cap, ask, row["stop"], fx)
+                size = risk.size(cap, ask, row["stop"], fx, forward=config.FORWARD)
             except risk.PaperError as exc:
                 conn.execute(
                     "UPDATE virtual_trades SET status='blocked',reason=%s WHERE decision=%s",
@@ -139,8 +173,19 @@ def step(conn, quotes, fx, day, close):
                 continue
             conn.execute(
                 """UPDATE virtual_trades SET status='open',entry_at=%s,entry=%s,entry_fx=%s,
-                quantity=%s,risk_aud=%s,mark=%s,marked_at=%s WHERE decision=%s""",
-                (stamp, ask, fx, size["quantity"], size["risk_aud"], bid, stamp, key),
+                quantity=%s,risk_aud=%s,mark=%s,marked_at=%s,mark_fx=%s,floor_override=%s WHERE decision=%s""",
+                (
+                    stamp,
+                    ask,
+                    fx,
+                    size["quantity"],
+                    size["risk_aud"],
+                    bid,
+                    stamp,
+                    fx,
+                    size.get("floor_override", False),
+                    key,
+                ),
             )
             continue
         reason = (
@@ -158,11 +203,22 @@ def step(conn, quotes, fx, day, close):
             fees = risk.ROUND_TRIP_USD * (fx + row["entry_fx"]) / 2
             conn.execute(
                 """UPDATE virtual_trades SET status='closed',exit_at=%s,exit=%s,exit_fx=%s,
-                reason=%s,net_aud=%s,turnover_aud=%s,mark=%s,marked_at=%s WHERE decision=%s""",
-                (stamp, bid, fx, reason, proceeds - cost - fees, proceeds + cost, bid, stamp, key),
+                reason=%s,net_aud=%s,turnover_aud=%s,mark=%s,marked_at=%s,mark_fx=%s WHERE decision=%s""",
+                (
+                    stamp,
+                    bid,
+                    fx,
+                    reason,
+                    proceeds - cost - fees,
+                    proceeds + cost,
+                    bid,
+                    stamp,
+                    fx,
+                    key,
+                ),
             )
         else:
             conn.execute(
-                "UPDATE virtual_trades SET mark=%s,marked_at=%s WHERE decision=%s",
-                (bid, stamp, key),
+                "UPDATE virtual_trades SET mark=%s,marked_at=%s,mark_fx=%s WHERE decision=%s",
+                (bid, stamp, fx, key),
             )
