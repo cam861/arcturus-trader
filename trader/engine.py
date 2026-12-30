@@ -12,7 +12,7 @@ from uuid import uuid4
 from opentelemetry import trace
 from psycopg.types.json import Jsonb
 
-from . import analyst, books, config, db, feed, paper, risk, strategy
+from . import analyst, books, config, db, feed, paper, recovery, risk, strategy
 from .telemetry import operation
 
 SCHEMA = """
@@ -96,6 +96,7 @@ def ready(conn, mapping):
 def state(conn, current):
     market = feed.snapshot(conn)
     run = paper.snapshot(conn)
+    run["forward"] = config.FORWARD
     run["blockers"] = ready(conn, market.get("mapping"))
     decisions = conn.execute("""SELECT id,at,symbol,portfolio,verdict,reason,latency_ms,
         cost_usd::text FROM decisions ORDER BY at DESC LIMIT 150""").fetchall()
@@ -106,11 +107,17 @@ def state(conn, current):
         and (datetime.now(UTC) - current["scan_at"]).total_seconds() < 30
         else []
     )
+    eligibility = current.get("eligibility") if recovery.enabled() else None
+    if eligibility and (
+        not current["scan_at"] or (datetime.now(UTC) - current["scan_at"]).total_seconds() > 30
+    ):
+        eligibility = {"level": "unavailable", "message": "No scanner update for 30 seconds"}
     return {
         "run": run,
         "feed": market,
         "usage": analyst.usage(conn),
         "scanner": scanner,
+        "eligibility": eligibility,
         "decisions": decisions,
     }
 
@@ -166,7 +173,8 @@ def decide(signal):
         reason or "Current two-sided quote, fresh FX and session",
         {k: candidate.get(k) for k in ("ask", "bid", "quoted_at", "fx")},
     )
-    filters = strategy.filters(evidence) if portfolio != "A" else []
+    failures = strategy.failed_filters(evidence) if portfolio != "A" else []
+    filters = [item["reason"] for item in failures]
     if not reason and filters:
         reason = " · ".join(filters)
     node(
@@ -221,7 +229,7 @@ def decide(signal):
             answer,
         )
     else:
-        node("Analyst", "skipped", "Mechanical book or earlier rejection")
+        node("Analyst", "skipped", "Mechanical book or earlier rejection", {"requested": False})
     next_quote = None
     if portfolio == "C" and not reason and candidate["run_id"]:
         next_quote = post_decision_quote(candidate, datetime.now(UTC))
@@ -229,6 +237,16 @@ def decide(signal):
         current = db.control(conn, lock=True)
         if conn.execute("SELECT 1 FROM decisions WHERE id=%s", (candidate["id"],)).fetchone():
             return
+        shadow = books.shadow_plan(conn, signal, failures, datetime.now(UTC))
+        if shadow:
+            # Do not mutate the evidence shared with the C decision.
+            evidence = {**evidence, "shadow": shadow}
+            node(
+                "Shadow portfolio",
+                "blocked" if shadow["blocked"] else "passed",
+                shadow["blocked"] or "Waiting for a new executable quote",
+                shadow.get("plan"),
+            )
         simulated = False
         if not reason:
             try:
@@ -239,7 +257,13 @@ def decide(signal):
                 cap = books.capacity(
                     conn, portfolio, candidate["sector"], strategy.session(), D(candidate["fx"])
                 )
-                plan = risk.size(cap, D(candidate["ask"]), D(candidate["stop"]), D(candidate["fx"]))
+                plan = risk.size(
+                    cap,
+                    D(candidate["ask"]),
+                    D(candidate["stop"]),
+                    D(candidate["fx"]),
+                    forward=config.FORWARD,
+                )
                 simulated = True
                 node("Virtual risk", "passed", "Next eligible quote required", plan)
             except risk.PaperError as exc:
@@ -284,7 +308,11 @@ def decide(signal):
                 candidate["run_id"],
             ),
         )
-        if not signal["blocked"]:
+        if shadow:
+            # The B decision UUID is the unique key. Never duplicate a rejection for C.
+            if not shadow["blocked"]:
+                books.enqueue(conn, candidate, books.SHADOW, False)
+        elif not signal["blocked"] and not (config.FORWARD and portfolio == "C" and failures):
             books.enqueue(
                 conn, candidate, portfolio, simulated, answer and answer["target"] == "tight"
             )
@@ -303,6 +331,28 @@ def scan(conn, market, current, day, window):
     }
     candidates = []
     now = datetime.now(UTC)
+    recovering = recovery.enabled()
+    if recovering:
+        # Only a closed five-minute boundary can trigger. Ignore a newer partial bucket.
+        expected = max(0, int((now - opening).total_seconds() // 300) * 5)
+        boundary = opening + timedelta(minutes=expected)
+        observed = max(0, int(((now - opening).total_seconds() - 4) // 60))
+        rows = recovery.overlay(conn, market["mapping"], rows, opening, now)
+        health_rows = rows
+        rows = {s: [r for r in data if r["at"] < boundary] for s, data in rows.items()}
+        fx_ok = bool(
+            current["fx"]
+            and current["broker"]
+            and 0
+            <= (now - datetime.fromisoformat(current["broker"]["synced_at"])).total_seconds()
+            <= 35
+        )
+        missing_history = set()
+        repaired = {
+            s: [r["digest"] for r in data if r.get("source")]
+            for s, data in rows.items()
+            if any(r.get("source") for r in data)
+        }
     synchronized = {}
     run = paper.snapshot(conn)
     discretion = conn.execute("""SELECT count(*) AS positions, coalesce(sum(risk_aud),0) AS risk
@@ -311,7 +361,11 @@ def scan(conn, market, current, day, window):
         symbol = ticker["symbol"]
         data = rows[symbol]
         q = strategy.valid_quote(ticker)
-        if not data or not strategy.continuous(data, opening):
+        if (
+            (recovering and len(data) != expected)
+            or not data
+            or not strategy.continuous(data, opening)
+        ):
             candidates.append(
                 (
                     {
@@ -343,7 +397,13 @@ def scan(conn, market, current, day, window):
             for s, m in moves.items()
             if s != symbol and strategy.classify(s) == sector and m is not None
         ]
-        prior = _prior(symbol, day, len(sample), int(now.timestamp() // 300))
+        prior = (
+            _prior(symbol, day, len(sample), int(now.timestamp() // 300))
+            if not recovering or sector not in (None, "Benchmark")
+            else {}
+        )
+        if recovering and (prior.get("samples", 0) < 5 or not prior.get("volume")):
+            missing_history.add(symbol)
         evidence = strategy.features(
             symbol, sample, q, prior, moves.get(BENCHMARK), mean(peers) if peers else None
         )
@@ -353,11 +413,19 @@ def scan(conn, market, current, day, window):
             open_risk_aud=str(discretion["risk"]),
             revisions=prior.get("revisions", []),
         )
+        if recovering:
+            evidence["bar_source"] = recovery.VERSION
+            evidence["repairs"] = {
+                s: hashes
+                for s, hashes in repaired.items()
+                if s == BENCHMARK or strategy.classify(s) == sector
+            }
         reason = None
         if not q or datetime.fromisoformat(q["quoted_at"]) < end:
             reason = "Need an entitled quote under two seconds old"
         elif (
-            not current["fx"]
+            (recovering and not fx_ok)
+            or not current["fx"]
             or not current["broker"]
             or (now - datetime.fromisoformat(current["broker"]["synced_at"])).total_seconds() > 35
         ):
@@ -368,12 +436,26 @@ def scan(conn, market, current, day, window):
             reason = "Invalid stop distance"
         elif now >= closing - timedelta(minutes=30):
             reason = "Entry window closed"
-        event = strategy.breakout(sample)
+        event = strategy.breakout(sample) and (
+            not recovering or (sector not in (None, "Benchmark") and symbol != BENCHMARK)
+        )
         # Wait for a usable quote on the new bar before consuming the one
         # opportunity per book. Still journal an expiry if none arrives.
         if (
             event
-            and (not q or datetime.fromisoformat(q["quoted_at"]) < end)
+            and (
+                not q
+                or datetime.fromisoformat(q["quoted_at"]) < end
+                or (
+                    recovering
+                    and (
+                        not fx_ok
+                        or moves.get(BENCHMARK) is None
+                        or not peers
+                        or not prior.get("volume")
+                    )
+                )
+            )
             and now < end + timedelta(seconds=45)
         ):
             event = False
@@ -414,13 +496,27 @@ def scan(conn, market, current, day, window):
                 {"candidate": proposal, "evidence": evidence, "blocked": reason} if event else None,
             )
         )
+    if recovering:
+        health = recovery.coverage(
+            health_rows,
+            opening,
+            observed,
+            BENCHMARK,
+            fx_ok,
+            now,
+            closing,
+            {q["symbol"]: q for q in market["symbols"]},
+            missing_history,
+        )
+        recovery.status(conn, current, health)
     candidates.sort(key=lambda pair: D(pair[0].get("score") or "-Infinity"), reverse=True)
     queued = []
     for rank, (_, signal) in enumerate(candidates, 1):
         if not signal:
             continue
         signal["evidence"]["rank"] = rank
-        for portfolio in "ABCD":
+        portfolios = "BC" if config.FORWARD else "ABCD"
+        for portfolio in portfolios:
             item = {
                 **signal,
                 "portfolio": portfolio,
@@ -466,12 +562,35 @@ def run():
                     current["broker_status"] != "connected"
                     or not window
                     or not market["symbols"]
+                    or (recovery.enabled() and market["status"] != "streaming")
                     or not window[0] <= datetime.now(UTC) < window[1]
                 ):
+                    unavailable = bool(
+                        window
+                        and window[0] <= datetime.now(UTC) < window[1] - timedelta(minutes=30)
+                    )
+                    recovery.status(
+                        conn,
+                        current,
+                        {
+                            "level": "unavailable",
+                            "message": "Scanner unavailable · no broker or contracts",
+                        }
+                        if unavailable
+                        else None,
+                    )
                     conn.execute("UPDATE control SET scanner='[]',scan_at=now()")
                     continue
                 settings = Jsonb(
                     {
+                        **(
+                            {
+                                "forward": "BC-v1",
+                                **({"recovery": recovery.VERSION} if recovery.enabled() else {}),
+                            }
+                            if config.FORWARD
+                            else {}
+                        ),
                         "sectors": os.getenv("SECTORS", ""),
                         "benchmark": BENCHMARK,
                         "rates": analyst.RATES,
@@ -499,6 +618,14 @@ def run():
                     (not frozen or market["status"] != "streaming", day),
                 )
                 if not frozen:
+                    recovery.status(
+                        conn,
+                        current,
+                        {
+                            "level": "unavailable",
+                            "message": "Scanner unavailable · session settings changed",
+                        },
+                    )
                     conn.execute("UPDATE control SET scanner='[]',scan_at=NULL")
                     paper.stop(conn, "Experiment settings changed during the session.")
                     continue

@@ -20,6 +20,7 @@ import {
   ChartLegendContent,
   type ChartConfig,
 } from "@/ui/chart";
+import { Shadow } from "@/shadow";
 import { Records } from "@/records";
 import { Loading, Message, Stats, Status, timestamp } from "@/shared";
 import {
@@ -40,6 +41,8 @@ const exports = {
   executions: "Paper executions",
   comparison: "Paired AI contribution",
   decisions: "Decisions",
+  reviews: "AI review journal",
+  shadow: "Shadow portfolio",
   usage: "AI usage",
   reconciliation: "Broker reconciliation",
   outcomes: "Hypothetical outcomes",
@@ -149,8 +152,8 @@ function Performance({ report }: { report: Report }) {
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="max-w-prose text-muted-foreground">
-          The four simulated portfolios are independent. Each uses the same
-          session dates and starting allocation.
+          Simulated portfolios start with separate allocations. In forward mode,
+          only B and C run.
         </p>
         <div
           role="group"
@@ -170,15 +173,18 @@ function Performance({ report }: { report: Report }) {
           ))}
         </div>
       </div>
-      {report.books.some((b) => !b.eligible) && (
+      {report.books.some((b) => b.sessions > 0 && !b.eligible) && (
         <Message>
-          <strong>Insufficient evidence for review. </strong>
+          <strong>
+            Early results. Review individual trades in AI journal.{" "}
+          </strong>
           {mixed
             ? "Strategy, feed or analyst settings changed during this period. Narrow the dates to a single cohort. "
             : null}
-          Each portfolio needs 60 complete sessions and 200 closed trades under
-          one strategy, feed mapping, model and settings. Unsettled costs or
-          positions can leave results unavailable.
+          The optional statistical check uses 60 complete sessions and 200
+          closed trades per portfolio under one strategy, feed mapping, model
+          and settings. Unsettled costs or positions can leave results
+          unavailable.
         </Message>
       )}
       <Trends
@@ -197,7 +203,7 @@ function Performance({ report }: { report: Report }) {
       />
       <Records
         title="Simulated performance"
-        rows={report.books}
+        rows={report.books.filter((b) => b.sessions > 0)}
         empty="No performance records for this period."
         fields={[
           { key: "portfolio", label: "Portfolio" },
@@ -259,8 +265,8 @@ function Performance({ report }: { report: Report }) {
           },
           {
             key: "eligible",
-            label: "Review",
-            render: (r) => (r.eligible ? "Eligible" : "Insufficient evidence"),
+            label: "Sample size",
+            render: (r) => (r.eligible ? "Threshold met" : "Preliminary"),
           },
         ]}
       />
@@ -717,7 +723,117 @@ function UsageHistory({ report }: { report: Report }) {
     />
   );
 }
+function Journal({ report }: { report: Report }) {
+  const rows = report.reviews;
+  const count = (value: string) =>
+    rows.filter((row) => row.opinion === value).length;
+  return (
+    <>
+      <Card className="p-5 shadow-none gap-3">
+        <h2>Opening range · forward review</h2>
+        <Stats
+          values={[
+            ["Accepted", count("ACCEPT")],
+            ["Declined", count("PASS")],
+            ["No decision", count("No decision")],
+            ["Not asked", count("Not asked")],
+          ]}
+        />
+        <p className="text-sm text-muted-foreground">
+          B follows the rules. C also requires AI acceptance. Each uses its own
+          next quote. Closed results include simulated trading fees. AI costs
+          are separate. A dash means no closed result. PASS means the model
+          declined the entry.
+        </p>
+      </Card>
+      <Records
+        title="AI journal"
+        rows={rows}
+        identify={(r) => r.id}
+        empty="No C decisions in this period. Check the scanner, benchmark, peers, history and FX."
+        fields={[
+          { key: "at", label: "New York", render: (r) => timestamp(r.at) },
+          { key: "symbol", label: "Symbol" },
+          { key: "opinion", label: "AI" },
+          {
+            key: "c_floor_override",
+            label: "C size",
+            render: (r) =>
+              r.c_floor_override
+                ? "1 share · above target"
+                : (r.c_quantity ?? "—"),
+          },
+          {
+            key: "reason",
+            label: "Reason",
+            render: (r) => (
+              <span className="block min-w-56 whitespace-normal wrap-anywhere">
+                {r.reason}
+              </span>
+            ),
+          },
+          {
+            key: "b_net_aud",
+            label: "B · AUD",
+            numeric: true,
+            render: (r) =>
+              r.b_net_aud == null ? r.b_status : formatted(r.b_net_aud),
+          },
+          {
+            key: "c_net_aud",
+            label: "C · AUD",
+            numeric: true,
+            render: (r) =>
+              r.c_net_aud == null ? r.c_status : formatted(r.c_net_aud),
+          },
+          {
+            key: "c_what_if_aud",
+            label: "Declined · what if AUD",
+            numeric: true,
+            render: (r) => formatted(r.c_what_if_aud),
+          },
+        ]}
+        action={(r) => (
+          <Button asChild variant="outline" size="sm">
+            <a href={"#decisions/" + encodeURIComponent(r.id)}>Inspect</a>
+          </Button>
+        )}
+        detail={(r) => (
+          <div className="grid gap-4 text-sm wrap-anywhere">
+            <p>
+              {timestamp(r.at)} · {r.symbol} · {r.opinion}
+            </p>
+            <p>{r.reason}</p>
+            {r.invalidation && <p>Invalidation · {r.invalidation}</p>}
+            <p>Decision record · {r.decision_reason}</p>
+            <p>
+              Rules B · {r.b_status} · AUD {formatted(r.b_net_aud)}
+            </p>
+            <p>
+              AI C · {r.c_status} · AUD {formatted(r.c_net_aud)}
+            </p>
+            <p>
+              C shares · {r.c_quantity ?? "—"} · Planned risk AUD{" "}
+              {formatted(r.c_risk_aud)}
+            </p>
+            <p>
+              Decision time · {r.latency_ms} ms · AI cost USD{" "}
+              {formatted(r.cost_usd, 6)}
+            </p>
+          </div>
+        )}
+      />
+      <p className="text-xs text-muted-foreground">
+        Declined outcomes are hypothetical. An unavailable model or expired
+        request is separate from a decline. Verify any broker fills in
+        Executions.
+      </p>
+    </>
+  );
+}
 const views = {
+  "AI journal": Journal,
+  "Shadow portfolio": Shadow,
   Performance: Performance,
   Reconciliation: Reconciliation,
   Executions,
@@ -737,10 +853,19 @@ export default function Reports({
   state: State;
   usage: boolean;
 }) {
-  const [dates, setDates] = useState(() => period(90));
+  const [dates, setDates] = useState(() =>
+    period(state.run.forward && !usage ? 1 : 90),
+  );
   const [draft, setDraft] = useState(dates);
-  const [view, setView] = useState<keyof typeof views>("Performance");
-  const resource = useRead<Report>("/api/reports?" + downloadQuery(dates));
+  const [view, setView] = useState<keyof typeof views>(
+    state.run.forward ? "AI journal" : "Performance",
+  );
+  const resource = useRead<Report>(
+    "/api/reports?" + downloadQuery(dates),
+    !usage && view === "Shadow portfolio" && dates.end === nyDate(new Date())
+      ? 15000
+      : undefined,
+  );
   const report = resource.data;
   const Surface = usage ? UsageHistory : views[view];
   return (
@@ -749,17 +874,19 @@ export default function Reports({
       <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
         <div className="flex flex-wrap gap-1">
           {!usage &&
-            Object.keys(views).map((v) => (
-              <Button
-                key={v}
-                size="sm"
-                variant={v === view ? "secondary" : "ghost"}
-                aria-pressed={v === view}
-                onClick={() => setView(v as keyof typeof views)}
-              >
-                {v}
-              </Button>
-            ))}
+            Object.keys(views)
+              .filter((v) => state.run.forward || v !== "Shadow portfolio")
+              .map((v) => (
+                <Button
+                  key={v}
+                  size="sm"
+                  variant={v === view ? "secondary" : "ghost"}
+                  aria-pressed={v === view}
+                  onClick={() => setView(v as keyof typeof views)}
+                >
+                  {v}
+                </Button>
+              ))}
         </div>
         {report && <Export report={report} />}
       </div>
@@ -821,7 +948,7 @@ export default function Reports({
             {report.start} – {report.end} · Generated {timestamp(report.as_of)}{" "}
             · {report.version}
           </p>
-          <Surface report={report} />
+          <Surface key={report.start + report.end} report={report} />
         </>
       )}
     </>

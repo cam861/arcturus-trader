@@ -5,6 +5,7 @@ import {
   FileDown,
   Plus,
   Radio,
+  Search,
   X,
 } from "lucide-react";
 import {
@@ -16,6 +17,7 @@ import {
   YAxis,
 } from "recharts";
 import type { Controls, State, Ticker } from "@/api";
+import { capBands, emptyFilters, filterWatchlist } from "@/watchlist";
 import { TickerSearch } from "@/ticker-search";
 import { Input } from "@/ui/input";
 import { cn } from "@/utils";
@@ -43,13 +45,85 @@ function QuoteStatus({ quote }: { quote: Quote }) {
 }
 
 type Entry = State["watchlist"][number];
+const usd = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 2,
+});
+
+function StockDetails({
+  item,
+  configured,
+}: {
+  item: Entry;
+  configured: boolean;
+}) {
+  const data = item.reference_data;
+  const previous = data?.previous;
+  return (
+    <div className="grid gap-4 border-t pt-4">
+      <Stats
+        values={[
+          ["Exchange", item.exchange],
+          ["Sector", item.sector],
+          ["Industry", item.industry],
+          [
+            "Market cap",
+            data?.market_cap == null ? "—" : usd.format(data.market_cap),
+          ],
+        ]}
+      />
+      {data ? (
+        <>
+          <div className="flex flex-wrap items-baseline justify-between gap-1">
+            <h3 className="text-sm font-medium">
+              {item.archived ? "Saved session" : "Previous session"} ·{" "}
+              {data.session}
+            </h3>
+            <span className="text-xs text-muted-foreground">
+              Massive · Split-adjusted · USD
+            </span>
+          </div>
+          <Stats
+            values={[
+              ["Open", formatted(previous?.open)],
+              ["High", formatted(previous?.high)],
+              ["Low", formatted(previous?.low)],
+              ["Close", formatted(previous?.close)],
+              ["Volume", formatted(previous?.volume, 0)],
+              ["52W low", formatted(data.low_52w)],
+              ["52W high", formatted(data.high_52w)],
+            ]}
+          />
+          {data.retrying && !item.archived && configured && (
+            <p className="text-xs text-muted-foreground">
+              Some data is unavailable. The worker will retry automatically.
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="text-xs text-muted-foreground">
+          {item.archived
+            ? "No saved daily data."
+            : configured
+              ? "Waiting for Massive stock data…"
+              : "Configure Massive for market cap and daily prices."}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function PriceChart({
   item,
+  configured,
   quote,
   disabled,
   edit,
 }: {
   item: Entry;
+  configured: boolean;
   quote?: Quote;
   disabled: boolean;
   edit: (symbol: string, archive: boolean) => void;
@@ -283,6 +357,7 @@ function PriceChart({
         IBKR · Contract {item.conid}
         {quote && " · Last quote " + timestamp(quote.at)}
       </p>
+      <StockDetails item={item} configured={configured} />
     </Card>
   );
 }
@@ -454,14 +529,24 @@ export default function Scanner({
   const [symbol, setSymbol] = useState("");
   const [archived, setArchived] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [filters, setFilters] = useState(emptyFilters);
+  const filtering = Boolean(
+    filters.search.trim() || filters.cap || filters.industry,
+  );
   const locked = state.run.running || state.run.intents.length > 0;
   const disabled = controls.disabled || locked;
-  const items = watchlist.filter((row) => row.archived === archived);
+  const industries = new Set(["Unknown"]);
+  if (filters.industry) industries.add(filters.industry);
+  for (const row of watchlist) {
+    if (row.industry) industries.add(row.industry);
+  }
+  const items = filterWatchlist(watchlist, archived, filters);
   const activeCount = watchlist.filter((row) => !row.archived).length;
   const selected = items.find((row) => row.symbol === symbol) ?? items[0];
   function edit(ticker: string, archive: boolean) {
     void controls.run("watchlist", { symbol: ticker, archive });
     if (!archive) {
+      setFilters(emptyFilters);
       setSymbol(ticker);
       setArchived(false);
       setAdding(false);
@@ -543,12 +628,72 @@ export default function Scanner({
               </Button>
             ))}
           </div>
+          <div className="grid grid-cols-2 gap-2 border-b p-3 text-xs">
+            <div className="relative col-span-2">
+              <Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" />
+              <Input
+                type="search"
+                className="pl-9"
+                placeholder="Search watchlist"
+                aria-label="Search watchlist"
+                value={filters.search}
+                onChange={(event) =>
+                  setFilters({ ...filters, search: event.target.value })
+                }
+              />
+            </div>
+            <select
+              aria-label="Market cap"
+              className="h-9 min-w-0 rounded-md border border-input bg-background px-2 dark:bg-input/30"
+              value={filters.cap}
+              onChange={(event) =>
+                setFilters({ ...filters, cap: event.target.value })
+              }
+            >
+              <option value="">Market cap</option>
+              {capBands.map(({ label }) => (
+                <option key={label}>{label}</option>
+              ))}
+              <option>Unknown</option>
+            </select>
+            <select
+              aria-label="Industry"
+              className="h-9 min-w-0 truncate rounded-md border border-input bg-background px-2 dark:bg-input/30"
+              value={filters.industry}
+              onChange={(event) =>
+                setFilters({ ...filters, industry: event.target.value })
+              }
+            >
+              <option value="">All industries</option>
+              {[...industries].sort().map((industry) => (
+                <option key={industry}>{industry}</option>
+              ))}
+            </select>
+            {filtering && (
+              <div className="col-span-2 flex items-center justify-between pl-1">
+                <span role="status" className="text-muted-foreground">
+                  {items.length} of{" "}
+                  {archived ? watchlist.length - activeCount : activeCount}{" "}
+                  symbols
+                </span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setFilters(emptyFilters)}
+                >
+                  <X /> Clear filters
+                </Button>
+              </div>
+            )}
+          </div>
           <div className="max-h-64 divide-y overflow-y-auto rounded-b-xl xl:max-h-[28rem]">
             {items.length === 0 && (
               <p className="p-4 text-sm text-muted-foreground">
-                {archived
-                  ? "No archived symbols."
-                  : "Add a symbol to start watching."}
+                {filtering
+                  ? "No symbols match these filters."
+                  : archived
+                    ? "No archived symbols."
+                    : "Add a symbol to start watching."}
               </p>
             )}
             {items.map((item) => {
@@ -582,6 +727,18 @@ export default function Scanner({
                       <Status status={item.error ? "Error" : "Pending"} />
                     </span>
                   )}
+                  {item.conid && (
+                    <span className="col-span-2 flex justify-between gap-2 text-xs text-muted-foreground">
+                      <span className="truncate">
+                        {item.industry || item.exchange || "—"}
+                      </span>
+                      <span className="font-mono">
+                        {item.reference_data?.market_cap == null
+                          ? "—"
+                          : usd.format(item.reference_data.market_cap)}
+                      </span>
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -591,6 +748,7 @@ export default function Scanner({
           <PriceChart
             key={selected.symbol}
             item={selected}
+            configured={state.massive_configured}
             quote={current}
             disabled={disabled}
             edit={edit}

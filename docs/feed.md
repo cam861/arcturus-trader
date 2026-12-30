@@ -10,6 +10,18 @@ Select a symbol and choose **Archive** to stop its subscription. The worker call
 
 PostgreSQL stores watchlist membership and minute bars. The worker writes sampled updates to Parquet in S3 or local RustFS. Chart history and coverage span compatible TWS revisions for the same contract, account, profile, storage location and units. The [Gateway migration](IB-Gateway-Migration-PRD.md) starts a separate history from the Web API recordings. Each active list change creates a separate feed plan for qualification and strategy checks. A change during a frozen experiment interrupts that evaluation. The chart can show earlier bars that are ineligible for the new plan.
 
+### Filter symbols and read stock details
+
+Search by ticker, company, exchange, sector or industry. Search ignores case and treats punctuation literally. Combine it with an industry and a USD market-cap range. Each range includes its lower bound and excludes its upper bound. **Unknown** finds missing values. Filters apply across Active and Archived. **Clear filters**, adding a symbol or restoring one resets the view. Filtering leaves subscriptions, feed plans and scanner decisions unchanged.
+
+| Source | What the watchlist uses |
+|---|---|
+| [IBKR streaming](https://www.interactivebrokers.com/docs/tws-api/doc/md/streaming-data) | Bid, ask, last and cumulative volume (ticks 1, 2, 4 and 8). Zero bid or ask size clears that side. Delayed ticks 66, 67, 68 and 74 invalidate real-time mode. The worker records receipt time and data mode. Minute OHLC and VWAP are calculated locally. |
+| [IBKR contract details](https://www.interactivebrokers.com/docs/tws-api/ref/contract-details) | Primary listing exchange, company name, broad sector (`industry`) and industry (`category`). Existing symbols pick these up at subscription. These labels never change the strategy’s configured `SECTORS`. |
+| [Massive](https://massive.com/docs/rest/stocks/overview) | Market cap and a fallback industry from the SIC description. Split-adjusted daily bars supply the previous session’s OHLCV and the high and low across available bars in the 52 weeks ending on that date. These are whole trading days, independent of the chart date and the regular-session IBKR recordings. |
+
+With `massive_key` configured, the worker refreshes active symbols for the latest XNYS session strictly before today in New York. It checks new additions first, pausing 30 seconds between symbols. Check the displayed session date while the list refreshes. Missing fields show a dash. Failed requests or a missing previous bar retry after an hour. Archived symbols retain the last snapshot. This cache is for display only and never fills gaps in recorded history.
+
 ## Before collecting evidence
 
 1. Confirm streaming subscriptions, paper sharing, private recording and analysis rights. Complete the [gateway setup](ibkr.md) and [S3 setup](history.md). Disable execution during observation. Keep the operator's computer awake and its clock synchronized.
@@ -58,3 +70,38 @@ The 95th percentile uses nearest rank. Absolute minute close and cumulative VWAP
 Paired diagnostics use one share at the next minute open, session-end exit and one basis point per side. Common fills use Massive prices for both signal sets. The observed sensitivity uses IBKR prices. These are diagnostic comparisons only. They omit commissions, actual fills, strategy sizing, model calls and broker queue position. Review all material differences and the separate portfolio reports before authorizing paper operation. Exact tick tape, depth strategies, paid Databento comparisons and automated correction of missing evidence are outside this mapping.
 
 A Pass applies to this measured mapping only. Paper execution separately requires explicit deployment settings including `PAPER_REVIEWED_MAPPING` equal to the reviewed digest, a valid account and risk checks, and an operator start. Never reuse the paper decision for production.
+
+### B and C simulation recovery
+
+The forward overlay starts raw qualification on 30 December 2026 with a 1× ticker
+volume multiplier. Freeze this plan before the opening bell. Raw evidence, chart
+coverage and qualification continue to reflect the original observations. A gap can
+still prevent qualification. No qualification review or paper order is authorised
+by recovery.
+
+Only when both FORWARD_SIMULATION and FORWARD_RECOVERY are enabled does the
+scanner read forward_repairs. A dedicated worker requests completed RTH one-minute
+TRADES for a verified live IBKR stock contract with missing or unusable minutes.
+It waits for the minute to close, checks the price range, average and volume,
+and verifies share units against at least five comparable ticker intervals.
+Volume corrections rebase the counter, and no stale last is used to price a trade.
+The worker retains the original data and stores the source, reason, timestamp,
+unit factor and digest separately. The benchmark and sector must use the same
+completed five-minute boundary as the candidate. A delayed repair cannot extend
+the 45-second deadline. The two-second executable quote check is unchanged.
+
+During the entry window the console shows coverage, eligible context, recent quotes
+and the number of recovered minutes. Alert level changes go to the journal.
+Existing operator-configured notifications remain opt-in.
+
+After the close plus the market-data delay, run the following in the paper worker.
+
+    python -m trader.forward_replay 2026-12-29
+
+This separate read-only process uses the frozen session, verified quote archives,
+recorded FX and unadjusted Massive replacement bars. It models four-second scans
+and half-second order checks, starting with A$5,000. It assumes repairs were
+available at minute close. The live worker uses IBKR TRADES and actual arrival
+times, so a replay cannot certify exact live execution. It outputs the Book B
+entries, blocked candidates, coverage gaps and the signals eligible for a Book C
+model call. It never invokes the model or modifies the paper journal.

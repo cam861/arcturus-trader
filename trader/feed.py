@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS feed_minutes(
   op numeric NOT NULL, hi numeric NOT NULL, lo numeric NOT NULL, cl numeric NOT NULL,
   volume numeric NOT NULL, vwap numeric NOT NULL, complete boolean NOT NULL,
   epoch bigint NOT NULL, archive text, PRIMARY KEY(mapping,symbol,at));
+ALTER TABLE feed_minutes ADD COLUMN IF NOT EXISTS fault text;
+ALTER TABLE feed_minutes ADD COLUMN IF NOT EXISTS observed numeric;
 CREATE INDEX IF NOT EXISTS feed_by_time ON feed_minutes(mapping,at);
 CREATE INDEX IF NOT EXISTS feed_by_symbol_time ON feed_minutes(symbol,at);
 CREATE TABLE IF NOT EXISTS feed_subscriptions(
@@ -114,7 +116,7 @@ def bars(conn, symbol: str, session: date, mapping: str):
         return []
     return conn.execute(
         """
-        SELECT at,op AS open,hi AS high,lo AS low,cl AS close,volume,vwap,complete,archive,epoch
+        SELECT at,op AS open,hi AS high,lo AS low,cl AS close,volume,vwap,complete,archive,epoch,fault,observed
         FROM feed_minutes WHERE mapping=%s
         AND symbol=%s AND at >= %s AND at < %s ORDER BY at""",
         (mapping, symbol, *bounds),
@@ -346,9 +348,17 @@ def _persist(conn, mapping, epoch, queue, closed):
         if minute.open is not None:
             conn.execute(
                 """
-                INSERT INTO feed_minutes(mapping,symbol,at,epoch,op,hi,lo,cl,volume,vwap,complete)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                (mapping, symbol, minute.at, epoch, *minute.values()),
+                INSERT INTO feed_minutes(mapping,symbol,at,epoch,op,hi,lo,cl,volume,vwap,complete,fault,observed)
+                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                (
+                    mapping,
+                    symbol,
+                    minute.at,
+                    epoch,
+                    *minute.values(),
+                    ",".join(sorted(minute.faults)) or None,
+                    minute.observed,
+                ),
             )
         # Retain quote-only and same-minute reconnect fragments without inventing
         # an OHLC bar or overwriting an earlier incomplete one.
@@ -473,7 +483,10 @@ def _listen(conn, mapping, plan, state, queue):
         if pending and tick >= next_subscribe:
             conid = contracts[pending[0]]
             if _paced(conn, conid):
-                gateway.call(session.subscribe(pending[0], conid), timeout=5)
+                profile = gateway.call(session.subscribe(pending[0], conid), timeout=5)
+                if profile:
+                    watchlist.save_profile(conn, pending[0], conid, profile)
+                    conn.commit()
                 pending.pop(0)
                 next_subscribe = tick + 0.25
             else:

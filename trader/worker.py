@@ -19,6 +19,7 @@ from . import (
     library,
     paper,
     reader,
+    recovery,
     strategy,
     watchlist,
 )
@@ -148,11 +149,13 @@ def broker_loop():
             """UPDATE control SET account=%s,account_digest=%s,broker_status=%s,
             broker=NULL,fx=NULL,epoch=epoch+1,version=version+1,
             broker_error=CASE WHEN broker_status='error' THEN broker_error END,
-            massive_configured=%s,store=NULL,heartbeat=now(),analyst_key=%s,scan_at=NULL,scanner='[]'""",
+            massive_configured=%s,store=NULL,heartbeat=now(),analyst_key=%s,eligibility=NULL,scan_at=NULL,scanner='[]'""",
             (
                 masked,
                 hashlib.sha256(account.encode()).hexdigest() if account else None,
-                previous if previous == "error" or (idle and previous == "disconnected") else "connecting",
+                previous
+                if previous == "error" or (idle and previous == "disconnected")
+                else "connecting",
                 bool(key),
                 analyst.ENABLED and bool(config.secret("openai_key")),
             ),
@@ -168,6 +171,8 @@ def broker_loop():
             (library.ticker_loop, (key,)),
             (feed.run, ()),
             (watchlist.resolve_pending, ()),
+            (watchlist.refresh_loop, (key,)),
+            (recovery.run, ()),
             (engine.run, ()),
             (engine.simulate, ()),
             (alerts.run, ()),

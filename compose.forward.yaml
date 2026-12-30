@@ -1,0 +1,17 @@
+# Apply last to an existing paper stack. Does not enable a paid model on its own.
+x-forward: &forward
+  FORWARD_SIMULATION: "enabled"
+  FORWARD_RECOVERY: "enabled"
+  FEED_VOLUME_MULTIPLIER: "1"
+  FEED_START: "2026-12-30"
+  PAPER_EXECUTION: "disabled"
+  PAPER_REVIEWED_MAPPING: ""
+
+services:
+  ib-gateway:
+    environment:
+      READ_ONLY_API: "yes"
+  web:
+    environment: *forward
+  worker:
+    environment: *forward
